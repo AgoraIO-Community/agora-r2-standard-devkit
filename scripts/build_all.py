@@ -30,8 +30,12 @@ def endpoint(language, https):
     return f"{'https' if https else 'http'}://{SERVICE_HOSTS[language]}/api".encode("ascii")
 
 
+def variant_suffix(language, video, https):
+    return f"{language}{'-video' if video else ''}{'' if https else '-http'}"
+
+
 def firmware_name(language, video, https):
-    return f"bk7259-{language}{'-video' if video else ''}{'' if https else '-http'}"
+    return f"r2-{variant_suffix(language, video, https)}"
 
 
 def elapsed(seconds):
@@ -235,9 +239,11 @@ def main():
     languages = LANGUAGES if args.language == "both" else (args.language,)
     outputs = []
     started = time.perf_counter()
-    for language in languages:
-        name = firmware_name(language, video, https)
-        variant = build_root / f"build-{name}"
+    variants = {
+        language: build_root / f"build-bk7259-{variant_suffix(language, video, https)}"
+        for language in languages
+    }
+    for variant in variants.values():
         if output_root == variant or output_root.is_relative_to(variant):
             raise RuntimeError("output directory cannot be inside a variant build")
     vendor = prepare_vendor(build_root, root=ROOT, dry_run=args.dry_run)
@@ -249,9 +255,8 @@ def main():
     staging = (tempfile.TemporaryDirectory(prefix=".mybot-build-all-", dir=output_root)
                if not args.dry_run else nullcontext())
     with staging as staged:
-        for language in languages:
+        for language, variant in variants.items():
             name = firmware_name(language, video, https)
-            variant = build_root / f"build-{name}"
             image_name = f"{name}.bin"
             command = ["make", "-C", str(variant / "solution/projects/mybot"),
                        "bk7259", f"SDK_DIR={sdk}"]

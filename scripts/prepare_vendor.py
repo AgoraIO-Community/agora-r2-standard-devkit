@@ -23,9 +23,9 @@ def main():
         raise RuntimeError("build root must be outside the repository or under its build directory")
     lines, found, options, video, https = build_all.source_config()
     stage = prepare_vendor(build_root)
-    name = build_all.firmware_name(args.language, video, https)
+    suffix = build_all.variant_suffix(args.language, video, https)
     project = build_all.prepare_variant(
-        build_root / f"build-{name}",
+        build_root / f"build-bk7259-{suffix}",
         build_all.variant_config(lines, found, options, args.language), clean=False,
         components=stage / "bk_solution_ai/components")
     print("Prepared official BK dependencies and MyBot project. Build with:")

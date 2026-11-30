@@ -147,8 +147,8 @@ Only `MYBOT_AUDIO_PTIME_MS=60` is supported by the pinned RTSA package.
 The default outputs are:
 
 ```text
-releases/bk7259-zh-CN-video.bin
-releases/bk7259-en-US-video.bin
+releases/r2-zh-CN-video.bin
+releases/r2-en-US-video.bin
 ```
 
 If video is disabled in the AP defconfig, `-video` is omitted. If HTTPS is disabled,

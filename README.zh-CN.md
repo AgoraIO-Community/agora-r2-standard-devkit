@@ -135,8 +135,8 @@ python3 scripts/build_all.py --no-clean
 默认输出为：
 
 ```text
-releases/bk7259-zh-CN-video.bin
-releases/bk7259-en-US-video.bin
+releases/r2-zh-CN-video.bin
+releases/r2-en-US-video.bin
 ```
 
 关闭视频后文件名不包含 `-video`；关闭 HTTPS 后文件名增加 `-http`。
