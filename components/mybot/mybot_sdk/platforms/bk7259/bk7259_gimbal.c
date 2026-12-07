@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "bk7259_gimbal.h"
 #include "bk7259_gimbal_prefs.h"
+#include "bk7259_gimbal_run.h"
 #include "bk7259_gimbal_stats.h"
 #include "bk7259_platform_log.h"
 
@@ -10,7 +11,6 @@
 #include <driver/gpio.h>
 #include <driver/uart.h>
 #include "gpio_driver.h"
-#include <math.h>
 #include <os/os.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -27,33 +27,31 @@
 #define TEST_START_DELAY_MS 10000U
 #define TEST_HOME_TIMEOUT_MS 5000U
 #define LIMIT_DWELL_MS 500U
-#define LIMIT_PPS 1000U
-#define LIMIT_DIAGONAL_PITCH_PPS 250U
 #define HOME_PERIOD_MS 1000U
+#define BOOT_HOME_TICKET 1U
+#define POSITION_RESPONSE_MS 250U
 #define HOME_RESPONSE_MS 900U
-#define HOME_GUARD_MS 250U
+#define RUN_HOME_MOVE_MS 450U  /* 90 degrees at the legacy 1000 PPS rate. */
 #define CHARGE_PERIOD_MS 2000U
 #define CHARGE_ACK_TIMEOUT_MS BK7259_GIMBAL_STATS_POWER_WINDOW_MS
 #define CHARGE_EXPIRY_MS 3000U
 #define LINK_LOSS_MS (CHARGE_EXPIRY_MS + CHARGE_ACK_TIMEOUT_MS)
 #define CONTROL_PERIOD_MS BK7259_GIMBAL_MOTION_PERIOD_MS
+#define MIN_STEP_WINDOW_MS 250U
 #define ARRIVAL_MARGIN_MS 100U
-#define CENTER_TIME_MS 280U
-#define PAN_LIMIT 800
-#define PITCH_UP_LIMIT (-200)
-#define PITCH_DOWN_LIMIT 100
+#define RUN_TIMEOUT_MARGIN_MS 1000U
 #define DIALOGUE_MAX_STEP 40
 #define MOTION_BLEND_MS 240U
 #define MOTION_LIMIT_TENTHS_PER_S 1600U
 #define LISTENING_INTERVAL_MS 3500U
 #define LISTENING_LEG_MS 560U
 #define THINKING_TURN_MS 700U
-#define SPEAKING_PERIOD_MS 1250U
-#define EB521_MOVE 0x61
+#define EB521_RUN 0x6a
+#define EB521_RUN_REPLY 0xea
+#define EB521_GET_POS 0x6b
+#define EB521_POS_REPLY 0xeb
 #define EB521_CHARGE 0x66
-#define EB521_MOVE_REPLY 0xe1
 #define EB521_CHARGE_REPLY 0xe6
-#define EB521_PROBE_CONTROL 2U
 
 typedef enum {
     MOTION_NONE,
@@ -65,7 +63,6 @@ typedef enum {
 typedef struct {
     motion_kind_t kind;
     uint32_t revision;
-    uint32_t started_at;
     union {
         bk7259_gimbal_scene_t scene;
         struct {
@@ -87,12 +84,20 @@ typedef struct {
     bk7259_gimbal_stats_t stats;
     bool stats_has_tx;
     struct {
+        uint8_t id;
+        uint8_t replacing_id;
+        bool started;
+        uint32_t revision;
+        uint32_t sent_at;
+        bk7259_run_kind_t kind;
+        bk7259_run_plan_t plan;
+    } run;
+    struct {
         bk7259_gimbal_test_state_t state;
         bk7259_gimbal_test_stage_t stage;
         uint32_t due_at;
         uint32_t expected_home;
         unsigned limit_index;
-        uint32_t limit_sent_at;
         bk7259_gimbal_stats_snapshot_t result;
     } test;
     uint32_t settings_revision;
@@ -117,72 +122,52 @@ typedef struct {
     beken_thread_t worker;
 } gimbal_context_t;
 
-typedef struct {
-    int16_t start;
-    int16_t target;
-    uint16_t ms_per_degree;
-} pose_axis_t;
+typedef enum {
+    POSITION_IDLE,
+    POSITION_WAIT,
+    POSITION_CENTERED,
+    POSITION_OFF_CENTER,
+} position_state_t;
 
 /* UART, parser and trajectory timing belong to the worker. */
 typedef struct {
     uint8_t rx[FRAME_BYTES];
     size_t used;
+    position_state_t position;
+    uint32_t position_sent_at;
+    uint32_t position_ticket, position_revision;
+    int16_t position_pan, position_pitch;
+    bool has_position_query;
     uint32_t home_ticket;
     uint32_t home_due;
-    uint32_t home_sent_at;
-    uint32_t home_fence_at;
-    bool home_waiting;
-    bool home_accepts_short_reply;
-    bool home_needs_fence;
-    bool home_has_fence;
-    bool home_sent;
-    bool disable_home_sent;
-    bool sent_ordinary_motion;
     bool confirmed_at_center;
-    bool recent_ordinary_zero;
-    uint32_t ordinary_zero_at;
 
     uint32_t charge_due;
     uint32_t last_tx_return_at;
     uint8_t last_tx_command;
+    uint8_t last_tx_bytes;
     uint32_t charge_sent_at;
     uint32_t last_link_rx_at;
     uint32_t last_on_at;
     uint32_t stats_tick_at;
     uint32_t charge_wire_ticket;
-    uint32_t probe_rx_bytes;
     uint8_t charge_wire_control;
     bool charge_waiting;
     bool on_reply_uncertain;
     bool off_reply_uncertain;
     bool charge_confirmed;
-    bool probe_echo;
 
     uint32_t motion_revision;
     uint32_t motion_due;
-    uint32_t path_elapsed_ms;
-    int16_t path_start_pan;
-    int16_t path_start_pitch;
-    uint8_t path_segment;
     bool opening;
     bool target_attempted;
-    bool attempted_point;
     bool has_motion_attempt;
     uint32_t motion_attempt_at;
-    int16_t planned_pan;
-    int16_t planned_pitch;
-    bool waiting_motion_ack;
-    uint32_t motion_arrival_window_ms;
-    pose_axis_t pose_pan;
-    pose_axis_t pose_pitch;
-    uint32_t pose_started_at;
-    uint32_t blend_at;
-    uint32_t blend_ms;
-    int16_t blend_pan;
-    int16_t blend_pitch;
+    int16_t pose_pan, pose_pitch;
 } gimbal_io_t;
 
 static gimbal_context_t s_gimbal;
+static uint8_t s_last_run_id; /* Retained across worker reinitialization. */
 /* The worker owns UART until exit is observed. These notifications remain
  * available across shutdown retries and another platform preparation. */
 static beken_mutex_t s_lock;
@@ -247,16 +232,15 @@ static void write_u16(uint8_t *bytes, uint16_t value)
 
 /* At FIFO-empty, one byte can still be shifting out. Budget that byte plus
  * the new frame at 8N1, rounded up, with one extra tick for clock phase. */
-static unsigned tx_tail_ms(uint8_t command)
+static unsigned tx_tail_ms(size_t bytes)
 {
-    unsigned bytes = command == EB521_MOVE ? 14U : 7U;
     return ((bytes + 1U) * 10U * 1000U + GIMBAL_BAUD - 1U) / GIMBAL_BAUD + 1U;
 }
 
 static uint32_t bus_idle_ms(const gimbal_io_t *io, uint32_t now)
 {
     uint32_t elapsed = now - io->last_tx_return_at;
-    unsigned tail = tx_tail_ms(io->last_tx_command);
+    unsigned tail = tx_tail_ms(io->last_tx_bytes);
     return elapsed > tail ? elapsed - tail : 0;
 }
 
@@ -267,15 +251,15 @@ static bool heartbeat_enabled(void)
 }
 
 /* Check before consuming any queued work or advancing a motion deadline. */
-static bool tx_ready(const gimbal_io_t *io, uint8_t command)
+static bool tx_ready_for(const gimbal_io_t *io, uint8_t command, size_t bytes)
 {
     uint32_t now = rtos_get_time();
-    if (io->last_tx_command && command != io->last_tx_command &&
+    if (io->last_tx_command && (command == EB521_CHARGE) != (io->last_tx_command == EB521_CHARGE) &&
         bus_idle_ms(io, now) < BK7259_GIMBAL_TX_GUARD_MS)
         return false;
-    if (command == EB521_MOVE && !io->charge_waiting) {
-        uint32_t reserved_until = now + tx_tail_ms(EB521_MOVE) + BK7259_GIMBAL_TX_GUARD_MS;
-        if (s_gimbal.charge_off_pending || s_gimbal.pending_probe ||
+    if (command != EB521_CHARGE && !io->charge_waiting) {
+        uint32_t reserved_until = now + tx_tail_ms(bytes) + BK7259_GIMBAL_TX_GUARD_MS;
+        if (s_gimbal.charge_off_pending ||
             (heartbeat_enabled() && (s_gimbal.charge_changed || due(reserved_until, io->charge_due))))
             return false;
     }
@@ -285,61 +269,47 @@ static bool tx_ready(const gimbal_io_t *io, uint8_t command)
 /* The single worker has secured the UART for this write. */
 static bool send_frame(gimbal_io_t *io, uint8_t command, const uint8_t *payload, size_t length)
 {
-    uint8_t frame[14] = {0x03, command, 0, (uint8_t)length};
-    if (length > sizeof(frame) - 6)
+    uint8_t frame[FRAME_BYTES] = {0x03, command};
+    size_t header = command == EB521_RUN || command == EB521_GET_POS ? 3U : 4U;
+    size_t size = header + length + 2U;
+    if (size > sizeof(frame))
         return false;
-    memcpy(frame + 4, payload, length);
-    write_u16(frame + 4 + length, crc16(frame, length + 4));
+    frame[header - 1U] = (uint8_t)length;
+    if (length)
+        memcpy(frame + header, payload, length);
+    write_u16(frame + size - 2U, crc16(frame, size - 2U));
     uint32_t started_at = rtos_get_time();
-    if (bk_uart_write_bytes(GIMBAL_UART, frame, (uint32_t)length + 6U) != BK_OK) {
+    if (bk_uart_write_bytes(GIMBAL_UART, frame, (uint32_t)size) != BK_OK) {
         MYBOT_LOGW(TAG, "UART write failed: command=0x%02x", (unsigned)command);
         return false;
     }
     uint32_t returned_at = rtos_get_time();
-    if (s_gimbal.stats_has_tx && io->last_tx_command != command) {
+    if (s_gimbal.stats_has_tx && io->last_tx_command != EB521_GET_POS && command != EB521_GET_POS &&
+        (io->last_tx_command == EB521_CHARGE) != (command == EB521_CHARGE)) {
         bk7259_gimbal_stats_snapshot_t *stats = &s_gimbal.stats.snapshot;
         uint32_t idle = bus_idle_ms(io, started_at);
-        uint32_t *pairs = command == EB521_MOVE ? &stats->charge_to_move_pairs : &stats->move_to_charge_pairs;
-        uint32_t *minimum = command == EB521_MOVE ? &stats->min_charge_to_move_idle_ms : &stats->min_move_to_charge_idle_ms;
+        uint32_t *pairs = command != EB521_CHARGE ? &stats->charge_to_move_pairs : &stats->move_to_charge_pairs;
+        uint32_t *minimum = command != EB521_CHARGE ? &stats->min_charge_to_move_idle_ms : &stats->min_move_to_charge_idle_ms;
         if (*pairs == 0 || idle < *minimum)
             *minimum = idle;
         ++*pairs;
     }
     io->last_tx_return_at = returned_at;
     io->last_tx_command = command;
+    io->last_tx_bytes = (uint8_t)size;
     s_gimbal.stats_has_tx = true;
     return true;
 }
 
-static bool write_move(gimbal_io_t *io, bk7259_gimbal_stats_group_t group, int16_t pan, int16_t pitch,
-                       uint16_t pan_speed, uint16_t pitch_speed, uint32_t arrival_window_ms)
+static void supersede_run(uint32_t now)
 {
-    if (pan < -900 || pan > 900 || pitch < -300 || pitch > 150)
-        return false;
-    uint8_t payload[8];
-    write_u16(payload, (uint16_t)pan);
-    write_u16(payload + 2, (uint16_t)pitch);
-    write_u16(payload + 4, pan_speed);
-    write_u16(payload + 6, pitch_speed);
-    if (!send_frame(io, EB521_MOVE, payload, sizeof(payload))) {
-        bk7259_gimbal_stats_tx_failed(&s_gimbal.stats, group);
-        return false;
+    if (s_gimbal.run.id) {
+        MYBOT_LOGI(TAG, "RUN superseded id=%u elapsed=%lu ms", s_gimbal.run.id,
+                   (unsigned long)(now - s_gimbal.run.sent_at));
+        bk7259_gimbal_stats_run_event(&s_gimbal.stats, BK7259_RUN_STAT_SUPERSEDED, now);
+        s_gimbal.run.replacing_id = s_gimbal.run.id;
+        s_gimbal.run.id = 0;
     }
-    bk7259_gimbal_stats_tx(&s_gimbal.stats, io->last_tx_return_at, group, pan, pitch, arrival_window_ms);
-    return true;
-}
-
-static bool send_move(gimbal_io_t *io, bk7259_gimbal_stats_group_t group, int16_t pan, int16_t pitch,
-                      uint16_t pan_speed, uint16_t pitch_speed, uint32_t arrival_window_ms)
-{
-    if (pan < -PAN_LIMIT || pan > PAN_LIMIT || pitch < PITCH_UP_LIMIT || pitch > PITCH_DOWN_LIMIT)
-        return false;
-    return write_move(io, group, pan, pitch, pan_speed, pitch_speed, arrival_window_ms);
-}
-
-static bool send_home(gimbal_io_t *io)
-{
-    return send_move(io, BK7259_GIMBAL_STATS_HOME, 0, 0, 1000, 1000, HOME_RESPONSE_MS);
 }
 
 /* Drop expired explicit actions at every gate transition. The phase remains
@@ -376,11 +346,10 @@ static void finish_test(bk7259_gimbal_test_state_t state, uint32_t now)
         return;
     if (s_gimbal.test.state == BK7259_GIMBAL_TEST_RUNNING) {
         if (state == BK7259_GIMBAL_TEST_INTERRUPTED) {
-            bk7259_gimbal_stats_cancel_test_arrivals(&s_gimbal.stats, now);
+            supersede_run(now);
             if (limit_running() && limit_step()->result == BK7259_GIMBAL_LIMIT_PENDING) {
                 bool expired = (int32_t)(now - s_gimbal.test.due_at) > 0;
                 limit_step()->result = expired ? BK7259_GIMBAL_LIMIT_TIMEOUT : BK7259_GIMBAL_LIMIT_CANCELLED;
-                bk7259_gimbal_stats_cancel_arrival(&s_gimbal.stats, s_gimbal.test.limit_sent_at);
             }
         }
         bk7259_gimbal_stats_snapshot(&s_gimbal.stats, now, &s_gimbal.test.result);
@@ -411,7 +380,7 @@ static int update_dialogue(bool active, bk7259_gimbal_phase_t phase, uint32_t no
         s_gimbal.phase = phase;
         s_gimbal.phase_at = now;
         if (ended) {
-            if (s_gimbal.ready) {
+            if (s_gimbal.ready || s_gimbal.home_ticket == BOOT_HOME_TICKET) {
                 start_home();
             } else {
                 s_gimbal.motion.kind = MOTION_NONE;
@@ -419,7 +388,6 @@ static int update_dialogue(bool active, bk7259_gimbal_phase_t phase, uint32_t no
             }
         } else {
             s_gimbal.motion.kind = MOTION_DIALOGUE;
-            s_gimbal.motion.started_at = s_gimbal.phase_at;
             ++s_gimbal.motion.revision;
             /* A real phase supersedes any unsent opening samples. */
             s_gimbal.opening_pending = started && s_gimbal.ready && phase == BK7259_GIMBAL_PHASE_NEUTRAL;
@@ -434,91 +402,26 @@ static int update_dialogue(bool active, bk7259_gimbal_phase_t phase, uint32_t no
     return result;
 }
 
-static void queue_scene(bk7259_gimbal_scene_t scene, uint32_t now)
+static void queue_scene(bk7259_gimbal_scene_t scene)
 {
     s_gimbal.opening_pending = false;
     s_gimbal.motion.kind = MOTION_SCENE;
     s_gimbal.motion.scene = scene;
-    s_gimbal.motion.started_at = now;
     ++s_gimbal.motion.revision;
-}
-
-static void cancel_superseded_motion(gimbal_io_t *io, uint32_t now)
-{
-    if (io->waiting_motion_ack && io->motion_revision != s_gimbal.motion.revision) {
-        bk7259_gimbal_stats_tick(&s_gimbal.stats, now);
-        bk7259_gimbal_stats_cancel_arrival(&s_gimbal.stats, io->motion_attempt_at);
-        io->waiting_motion_ack = false;
-    }
 }
 
 static void sync_home(gimbal_io_t *io, uint32_t now)
 {
-    cancel_superseded_motion(io, now);
+    if (io->position_ticket != s_gimbal.home_ticket ||
+        (s_gimbal.ready && io->position_revision != s_gimbal.motion.revision))
+        io->position = POSITION_IDLE;
+    if (s_gimbal.run.id && s_gimbal.run.revision != (s_gimbal.run.kind == BK7259_RUN_HOME ?
+            s_gimbal.home_ticket : s_gimbal.motion.revision))
+        supersede_run(now);
     if (io->home_ticket == s_gimbal.home_ticket)
         return;
-    if (io->home_waiting) {
-        bk7259_gimbal_stats_tick(&s_gimbal.stats, now);
-        bk7259_gimbal_stats_cancel_arrival(&s_gimbal.stats, io->home_sent_at);
-    }
     io->home_ticket = s_gimbal.home_ticket;
-    io->home_waiting = false;
-    io->home_sent = false;
-    io->home_needs_fence = io->sent_ordinary_motion;
-    io->home_has_fence = false;
-    /* A short 04 has no position. After ordinary movements, wait for a
-     * later round trip before trusting an untagged immediate response. */
-    io->home_fence_at = now + (io->home_needs_fence ? HOME_GUARD_MS : 0);
-    io->home_due = io->home_fence_at;
-    io->waiting_motion_ack = false;
-}
-
-static int16_t estimate_axis(const pose_axis_t *axis, uint32_t elapsed)
-{
-    int delta = axis->target - axis->start;
-    uint32_t travel = (uint32_t)abs(delta) * axis->ms_per_degree;
-    if (elapsed >= (travel + 9U) / 10U)
-        return axis->target;
-
-    /* The duration check bounds this multiplication and the result stays
-     * between the start and target. Angles are measured in tenths of a degree. */
-    int progress = (int)(elapsed * 10U / axis->ms_per_degree);
-    return (int16_t)(axis->start + (delta < 0 ? -progress : progress));
-}
-
-static void estimate_pose(const gimbal_io_t *io, uint32_t now, int16_t *pan, int16_t *pitch)
-{
-    uint32_t elapsed = now - io->pose_started_at;
-    *pan = estimate_axis(&io->pose_pan, elapsed);
-    *pitch = estimate_axis(&io->pose_pitch, elapsed);
-}
-
-/* Each submitted absolute target replaces the previous device trajectory.
- * The estimate follows the protocol speed from the preceding estimate. */
-static void record_pose_command(gimbal_io_t *io, uint32_t now, int16_t target_pan,
-                                int16_t target_pitch, uint16_t pan_pps, uint16_t pitch_pps)
-{
-    int16_t pan, pitch;
-    estimate_pose(io, now, &pan, &pitch);
-    io->pose_pan = (pose_axis_t){pan, target_pan, (uint16_t)(5000U / pan_pps)};
-    io->pose_pitch = (pose_axis_t){pitch, target_pitch, (uint16_t)(5000U / pitch_pps)};
-    io->pose_started_at = now;
-}
-
-static void await_motion_arrival(gimbal_io_t *io, int16_t pan, int16_t pitch,
-                                 uint16_t pan_pps, uint16_t pitch_pps, uint32_t window)
-{
-    record_pose_command(io, io->last_tx_return_at, pan, pitch, pan_pps, pitch_pps);
-    io->motion_attempt_at = io->last_tx_return_at;
-    io->has_motion_attempt = true;
-    io->motion_arrival_window_ms = window;
-    io->waiting_motion_ack = true;
-    io->sent_ordinary_motion = true;
-    io->confirmed_at_center = false;
-    if (pan == 0 && pitch == 0) {
-        io->recent_ordinary_zero = true;
-        io->ordinary_zero_at = io->last_tx_return_at;
-    }
+    io->home_due = now;
 }
 
 static uint32_t arrival_window(unsigned pan_distance, unsigned pitch_distance,
@@ -527,8 +430,8 @@ static uint32_t arrival_window(unsigned pan_distance, unsigned pitch_distance,
     uint32_t pan_ms = (pan_distance * (5000U / pan_pps) + 9U) / 10U;
     uint32_t pitch_ms = (pitch_distance * (5000U / pitch_pps) + 9U) / 10U;
     uint32_t window = (pan_ms > pitch_ms ? pan_ms : pitch_ms) + ARRIVAL_MARGIN_MS;
-    if (window < BK7259_GIMBAL_STATS_NORMAL_WINDOW_MS)
-        return BK7259_GIMBAL_STATS_NORMAL_WINDOW_MS;
+    if (window < MIN_STEP_WINDOW_MS)
+        return MIN_STEP_WINDOW_MS;
     return window < BK7259_GIMBAL_ARRIVAL_MAX_MS ? window : BK7259_GIMBAL_ARRIVAL_MAX_MS;
 }
 
@@ -537,87 +440,107 @@ static void confirm_home(gimbal_io_t *io)
     ++s_gimbal.stats.snapshot.center_confirmed;
     s_gimbal.ready = true;
     s_gimbal.centered_ticket = s_gimbal.home_ticket;
-    io->home_waiting = false;
-    io->sent_ordinary_motion = false;
+    s_gimbal.run.replacing_id = 0;
     io->confirmed_at_center = true;
-    io->recent_ordinary_zero = false;
-    io->pose_pan = (pose_axis_t){0};
-    io->pose_pitch = (pose_axis_t){0};
+    io->pose_pan = 0;
+    io->pose_pitch = 0;
     io->has_motion_attempt = false;
-    io->waiting_motion_ack = false;
     /* Timing starts here after returning from an offline interval. */
     s_gimbal.phase_at = rtos_get_time();
-    io->pose_started_at = s_gimbal.phase_at;
     notify(&s_centered);
     MYBOT_LOGI(TAG, "gimbal center confirmed");
 }
 
-static void on_move_reply(gimbal_io_t *io, const uint8_t *frame, size_t size, uint32_t now)
+/* Position replies have no transaction ID. Only the current home ticket or
+ * dialogue revision can consume a fresh sample. Space queries so a revoked
+ * request drains before another untagged reply can be accepted. */
+static void on_position_reply(gimbal_io_t *io, const uint8_t *payload, uint32_t now)
 {
-    uint8_t code = frame[4];
-    bool complete = size == 11 && code == 6;
-    bool immediate = size == 7 && (code == 0 || code == 1 || code == 2 || code == 4);
-    if (!complete && !immediate) {
-        bk7259_gimbal_stats_bad_reply(&s_gimbal.stats);
+    if ((!s_gimbal.probe_running && io->position != POSITION_WAIT) ||
+        now - io->position_sent_at > POSITION_RESPONSE_MS)
         return;
-    }
-    int16_t pan = complete ? read_i16(frame + 5) : 0;
-    int16_t pitch = complete ? read_i16(frame + 7) : 0;
-    bool allow_home_arrival = io->disable_home_sent ||
-        (io->home_waiting && io->home_ticket == s_gimbal.home_ticket &&
-         (complete ? !io->recent_ordinary_zero : io->home_accepts_short_reply));
-    const bk7259_gimbal_stats_request_t *matched =
-        bk7259_gimbal_stats_reply(&s_gimbal.stats, now, code, pan, pitch, allow_home_arrival);
-    if (!s_gimbal.settings.motion_enabled)
-        return;
-    if (limit_running() && matched && matched->group == BK7259_GIMBAL_STATS_NORMAL &&
-        matched->sent_at == s_gimbal.test.limit_sent_at && limit_step()->result == BK7259_GIMBAL_LIMIT_PENDING) {
-        bk7259_gimbal_limit_step_t *step = limit_step();
-        uint16_t elapsed = (uint16_t)(now - matched->sent_at);
-        bool unique_short = immediate && !matched->overlapping && !matched->short_uncertain;
-        if ((unique_short || (code == 4 && matched->arrived)) && !step->has_ack) {
-            step->ack_ms = elapsed;
-            step->has_ack = true;
-        }
-        if (matched->arrived && (code == 4 || complete)) {
-            step->arrival_ms = elapsed;
-            step->has_arrival = true;
-            step->result = BK7259_GIMBAL_LIMIT_REACHED;
-            s_gimbal.test.due_at = now + LIMIT_DWELL_MS;
-        } else if (unique_short && (code == 1 || code == 2)) {
-            step->result = BK7259_GIMBAL_LIMIT_REJECTED;
-            recover_home(now);
-            return;
-        }
-    }
-    if (code == 1) {
-        io->home_waiting = false;
-        if (s_gimbal.ready) {
-            MYBOT_LOGW(TAG, "EB521 boot demonstration detected, centering again");
-            recover_home(now);
-        }
+    int16_t pan = read_i16(payload);
+    int16_t pitch = read_i16(payload + 2);
+    if (pan < -900 || pan > 900 || pitch < -300 || pitch > 150) {
+        MYBOT_LOGW(TAG, "GET_POS invalid pan=%d pitch=%d (0.1 deg)", pan, pitch);
         return;
     }
     io->last_link_rx_at = now;
-    if (!matched)
-        return;
-    if (matched->group == BK7259_GIMBAL_STATS_NORMAL && io->waiting_motion_ack &&
-        matched->sent_at == io->motion_attempt_at) {
-        if (matched->arrived && (code == 4 || complete)) {
-            io->waiting_motion_ack = false;
-            io->confirmed_at_center = matched->pan == 0 && matched->pitch == 0;
-            io->pose_pan = (pose_axis_t){.start = matched->pan, .target = matched->pan};
-            io->pose_pitch = (pose_axis_t){.start = matched->pitch, .target = matched->pitch};
-        } else if (code == 2 && !matched->overlapping && !matched->short_uncertain) {
-            io->waiting_motion_ack = false;
-            io->pose_pan.target = io->pose_pan.start;
-            io->pose_pitch.target = io->pose_pitch.start;
+    if (s_gimbal.probe_running || s_gimbal.pending_probe) {
+        MYBOT_LOGI(TAG, "UART probe GET_POS pan=%d pitch=%d (0.1 deg)", pan, pitch);
+        s_gimbal.pending_probe = false;
+        if (s_gimbal.probe_running) {
+            s_gimbal.probe_running = false;
+            return; /* This reply belongs exclusively to the diagnostic. */
         }
-    } else if (matched->group == BK7259_GIMBAL_STATS_HOME && matched->arrived &&
-               matched->sent_at == io->home_sent_at && allow_home_arrival &&
-               !s_gimbal.ready && io->home_waiting && (code == 4 || complete)) {
-        confirm_home(io);
     }
+    io->position_pan = pan;
+    io->position_pitch = pitch;
+    io->position = pan || pitch ? POSITION_OFF_CENTER : POSITION_CENTERED;
+    MYBOT_LOGI(TAG, "GET_POS pan=%d pitch=%d (0.1 deg)", pan, pitch);
+}
+
+static bool can_still_leave_center(uint32_t now)
+{
+    bool ends_at_center = s_gimbal.run.kind == BK7259_RUN_HOME ||
+        (s_gimbal.run.plan.steps == 1 && !s_gimbal.run.plan.pan && !s_gimbal.run.plan.pitch);
+    return s_gimbal.run.replacing_id && !ends_at_center &&
+           now - s_gimbal.run.sent_at < s_gimbal.run.plan.duration_ms + RUN_TIMEOUT_MARGIN_MS;
+}
+
+static position_state_t check_center_position(gimbal_io_t *io, uint32_t now)
+{
+    /* A sample delayed behind another bus operation must also be refreshed. */
+    if (io->position != POSITION_IDLE && now - io->position_sent_at > POSITION_RESPONSE_MS) {
+        if (io->position == POSITION_WAIT)
+            MYBOT_LOGW(TAG, "GET_POS timeout; center move deferred");
+        io->position = POSITION_IDLE;
+        return POSITION_IDLE;
+    }
+    if (io->position == POSITION_CENTERED && can_still_leave_center(now)) {
+        /* The snapshot may be an old trajectory passing through (0,0). */
+        io->position = POSITION_IDLE;
+        return POSITION_IDLE;
+    }
+    if (io->position == POSITION_IDLE) {
+        if (s_gimbal.probe_running || (io->has_position_query && now - io->position_sent_at < HOME_PERIOD_MS) ||
+            !tx_ready_for(io, EB521_GET_POS, 5U))
+            return POSITION_IDLE;
+        bool sent = send_frame(io, EB521_GET_POS, NULL, 0);
+        io->position_sent_at = sent ? io->last_tx_return_at : rtos_get_time();
+        io->has_position_query = true;
+        io->position_ticket = s_gimbal.home_ticket;
+        io->position_revision = s_gimbal.motion.revision;
+        if (sent) {
+            io->position = POSITION_WAIT;
+            MYBOT_LOGI(TAG, "GET_POS sent before center");
+        }
+    }
+    return io->position;
+}
+
+static void service_position_probe(gimbal_io_t *io, uint32_t now)
+{
+    if (s_gimbal.probe_running && now - io->position_sent_at > POSITION_RESPONSE_MS) {
+        s_gimbal.probe_running = false;
+        MYBOT_LOGW(TAG, "UART probe GET_POS timeout");
+    }
+    if (!s_gimbal.pending_probe || io->position != POSITION_IDLE ||
+        (io->has_position_query && now - io->position_sent_at < HOME_PERIOD_MS) ||
+        !tx_ready_for(io, EB521_GET_POS, 5U))
+        return;
+    s_gimbal.pending_probe = false;
+    s_gimbal.probe_running = send_frame(io, EB521_GET_POS, NULL, 0);
+    io->has_position_query = true;
+    io->position_sent_at = rtos_get_time();
+}
+
+/* Consume exactly one sample once its corresponding decision reaches the
+ * wire, or immediately when it confirms the head is already at center. */
+static void consume_position(gimbal_io_t *io)
+{
+    io->position = POSITION_IDLE;
+    io->has_position_query = false;
 }
 
 static void finish_charge_off(uint32_t ticket, int result)
@@ -634,24 +557,11 @@ static void on_charge_reply(gimbal_io_t *io, uint8_t code, uint32_t now)
     if (!io->charge_waiting || now - io->charge_sent_at > CHARGE_ACK_TIMEOUT_MS)
         return;
     uint8_t control = io->charge_wire_control;
-    if (control == EB521_PROBE_CONTROL) {
-        if (code == 2) {
-            io->charge_waiting = false;
-            s_gimbal.probe_running = false;
-            MYBOT_LOGI(TAG, "UART probe E6/02 verified: rx_bytes=%lu echo=%s",
-                       (unsigned long)io->probe_rx_bytes, io->probe_echo ? "seen" : "none");
-        }
-        return;
-    }
-    /* 02 is the diagnostic acknowledgement. A delayed diagnostic response
-     * must never satisfy a legal charging request. */
     if (code != 0)
         return;
 
     io->charge_waiting = false;
     io->last_link_rx_at = now;
-    if (io->home_ticket == s_gimbal.home_ticket && due(io->charge_sent_at, io->home_fence_at))
-        io->home_has_fence = true;
     if (control == 1) {
         if (!io->charge_confirmed && !io->off_reply_uncertain) {
             io->charge_confirmed = true;
@@ -671,8 +581,179 @@ static void on_charge_reply(gimbal_io_t *io, uint8_t code, uint32_t now)
     }
 }
 
-/* Parse only V1.2 reply sizes, and retain a possible partial frame. A flood
- * consumes at most one 200-byte UART read and one buffer scan per poll. */
+static const char *run_name(bk7259_run_kind_t kind)
+{
+    static const char *const names[] = {
+        [BK7259_RUN_OPENING] = "opening", [BK7259_RUN_LISTENING] = "listening",
+        [BK7259_RUN_SPEAKING] = "speaking", [BK7259_RUN_HAPPY] = "happy",
+        [BK7259_RUN_SAD] = "sad", [BK7259_RUN_ANGRY] = "angry",
+        [BK7259_RUN_SURPRISED] = "surprised", [BK7259_RUN_LIMIT] = "limit",
+        [BK7259_RUN_HOME] = "home", [BK7259_RUN_TARGET] = "target",
+        [BK7259_RUN_LIMIT_STEP] = "limit-step",
+    };
+    return names[kind];
+}
+
+static void fail_run(uint32_t now, bk7259_run_stat_event_t result, bool booting)
+{
+    bk7259_gimbal_stats_run_event(&s_gimbal.stats, result, now);
+    s_gimbal.run.replacing_id = s_gimbal.run.id;
+    s_gimbal.run.id = 0;
+    if (s_gimbal.run.kind == BK7259_RUN_HOME)
+        return; /* The pending home ticket owns the next 1 Hz attempt. */
+    if (s_gimbal.run.kind == BK7259_RUN_LIMIT_STEP && limit_running()) {
+        limit_step()->result = result == BK7259_RUN_STAT_TIMEOUT ? BK7259_GIMBAL_LIMIT_TIMEOUT :
+                                                                  BK7259_GIMBAL_LIMIT_REJECTED;
+    }
+    recover_home(now);
+    /* During boot, keep the current dialogue phase through a fresh home;
+     * an explicitly rejected RUN never started. Silence/fault is uncertain. */
+    if (!booting)
+        s_gimbal.motion.kind = MOTION_NONE;
+}
+
+static uint32_t run_response_window(void)
+{
+    if (s_gimbal.run.kind == BK7259_RUN_HOME)
+        return HOME_RESPONSE_MS;
+    if (s_gimbal.run.kind == BK7259_RUN_LIMIT_STEP && limit_running())
+        return s_gimbal.test.due_at - s_gimbal.run.sent_at;
+    return s_gimbal.run.plan.duration_ms + RUN_TIMEOUT_MARGIN_MS;
+}
+
+static void expire_run_if_due(uint32_t now)
+{
+    if (s_gimbal.run.id && now - s_gimbal.run.sent_at > run_response_window()) {
+        MYBOT_LOGW(TAG, "RUN timeout id=%u kind=%s started=%d elapsed=%lu ms; centering",
+                   s_gimbal.run.id, run_name(s_gimbal.run.kind), (int)s_gimbal.run.started,
+                   (unsigned long)(now - s_gimbal.run.sent_at));
+        fail_run(now, BK7259_RUN_STAT_TIMEOUT, false);
+    }
+}
+
+static void include_run_pose(bk7259_run_plan_t *plan, int16_t pan, int16_t pitch)
+{
+    if (pan < plan->pan_min) plan->pan_min = pan;
+    if (pan > plan->pan_max) plan->pan_max = pan;
+    if (pitch < plan->pitch_min) plan->pitch_min = pitch;
+    if (pitch > plan->pitch_max) plan->pitch_max = pitch;
+}
+
+static void on_run_reply(gimbal_io_t *io, const uint8_t *payload, uint32_t now)
+{
+    bk7259_run_event_t ev;
+    if (!bk7259_run_decode(payload, 9U, &ev)) {
+        bk7259_gimbal_stats_run_event(&s_gimbal.stats, BK7259_RUN_STAT_BAD, now);
+        MYBOT_LOGW(TAG, "invalid EA id=%u state=%u reason=%u", payload[0], payload[1], payload[2]);
+        return;
+    }
+    bool home = s_gimbal.run.kind == BK7259_RUN_HOME;
+    if (!s_gimbal.run.id || ev.id != s_gimbal.run.id ||
+        s_gimbal.run.revision != (home ? s_gimbal.home_ticket : s_gimbal.motion.revision)) {
+        bk7259_gimbal_stats_run_event(&s_gimbal.stats, BK7259_RUN_STAT_STALE, now);
+        MYBOT_LOGW(TAG, "late EA ignored id=%u state=%u active_id=%u pan=%d pitch=%d",
+                   ev.id, ev.state, s_gimbal.run.id, ev.pan, ev.pitch);
+        return;
+    }
+    const bk7259_run_plan_t *plan = &s_gimbal.run.plan;
+    uint32_t elapsed = now - s_gimbal.run.sent_at;
+    if (elapsed > run_response_window()) {
+        MYBOT_LOGW(TAG, "RUN timeout before EA id=%u state=%u elapsed=%lu ms", ev.id, ev.state,
+                   (unsigned long)elapsed);
+        fail_run(now, BK7259_RUN_STAT_TIMEOUT, false);
+        return;
+    }
+    if ((ev.state == BK7259_RUN_DONE && (ev.step != plan->steps || ev.cycle != plan->repeats ||
+                                         ev.pan != plan->pan || ev.pitch != plan->pitch)) ||
+        ev.step > plan->steps || ev.cycle > plan->repeats) {
+        bk7259_gimbal_stats_run_event(&s_gimbal.stats, BK7259_RUN_STAT_BAD, now);
+        MYBOT_LOGW(TAG, "EA mismatch id=%u state=%u step=%u cycle=%u pan=%d pitch=%d",
+                   ev.id, ev.state, ev.step, ev.cycle, ev.pan, ev.pitch);
+        return;
+    }
+
+    io->last_link_rx_at = now;
+    bk7259_gimbal_limit_step_t *step = s_gimbal.run.kind == BK7259_RUN_LIMIT_STEP && limit_running() ?
+                                       limit_step() : NULL;
+    if (ev.state == BK7259_RUN_REJECTED || ev.state == BK7259_RUN_FAULT) {
+        MYBOT_LOGW(TAG, "EA %s id=%u reason=%u step=%u cycle=%u pan=%d pitch=%d elapsed=%lu ms",
+                   ev.state == BK7259_RUN_REJECTED ? "REJECTED" : "FAULT", ev.id, ev.reason,
+                   ev.step, ev.cycle, ev.pan, ev.pitch, (unsigned long)elapsed);
+        fail_run(now, ev.state == BK7259_RUN_REJECTED ? BK7259_RUN_STAT_REJECTED : BK7259_RUN_STAT_FAULT,
+                 ev.state == BK7259_RUN_REJECTED && ev.reason == 1);
+        return;
+    }
+    if (ev.state == BK7259_RUN_RUNNING) {
+        if (s_gimbal.run.started)
+            return;
+        s_gimbal.run.started = true;
+        if (step) {
+            step->has_ack = true;
+            step->ack_ms = (uint16_t)elapsed;
+        }
+        include_run_pose(&s_gimbal.run.plan, ev.pan, ev.pitch);
+        bk7259_gimbal_stats_run_event(&s_gimbal.stats, BK7259_RUN_STAT_STARTED, now);
+    } else {
+        bk7259_gimbal_stats_run_event(&s_gimbal.stats, BK7259_RUN_STAT_DONE, now);
+        s_gimbal.run.id = 0;
+        io->confirmed_at_center = ev.pan == 0 && ev.pitch == 0;
+    }
+    MYBOT_LOGI(TAG, "EA %s id=%u step=%u cycle=%u pan=%d pitch=%d elapsed=%lu ms",
+               ev.state == BK7259_RUN_RUNNING ? "RUNNING" : "DONE", ev.id, ev.step, ev.cycle,
+               ev.pan, ev.pitch, (unsigned long)elapsed);
+    io->pose_pan = ev.pan;
+    io->pose_pitch = ev.pitch;
+    if (ev.state != BK7259_RUN_DONE)
+        return;
+
+    if (home) {
+        if (s_gimbal.settings.motion_enabled && !s_gimbal.ready)
+            confirm_home(io);
+    } else if (step) {
+        step->result = BK7259_GIMBAL_LIMIT_REACHED;
+        step->has_arrival = true;
+        step->arrival_ms = (uint16_t)elapsed;
+        s_gimbal.test.due_at = now + LIMIT_DWELL_MS;
+    } else if (s_gimbal.run.kind == BK7259_RUN_LIMIT) {
+        finish_test(BK7259_GIMBAL_TEST_COMPLETED, now);
+    } else if (s_gimbal.motion.kind == MOTION_SCENE) {
+        /* The simulator holds the last SAD pose. The self-test still
+         * checks center before starting the next scene. */
+        if (s_gimbal.run.kind == BK7259_RUN_SAD && !test_active())
+            s_gimbal.motion.kind = MOTION_NONE;
+        else
+            start_home();
+    } else if (s_gimbal.run.kind == BK7259_RUN_OPENING) {
+        s_gimbal.opening_pending = false;
+        io->opening = false;
+        io->target_attempted = true;
+    } else if (s_gimbal.run.kind == BK7259_RUN_LISTENING) {
+        io->motion_due = now + LISTENING_INTERVAL_MS - ((now - s_gimbal.phase_at) % LISTENING_INTERVAL_MS);
+    }
+}
+
+static void log_rx_bytes(const char *kind, const uint8_t *bytes, size_t length)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    enum { CHUNK_BYTES = 40 };
+    char hex[3 * CHUNK_BYTES];
+    for (size_t offset = 0; offset < length; offset += CHUNK_BYTES) {
+        size_t count = length - offset;
+        if (count > CHUNK_BYTES)
+            count = CHUNK_BYTES;
+        for (size_t i = 0; i < count; ++i) {
+            uint8_t value = bytes[offset + i];
+            hex[3 * i] = digits[value >> 4];
+            hex[3 * i + 1] = digits[value & 15U];
+            hex[3 * i + 2] = i + 1 == count ? '\0' : ' ';
+        }
+        MYBOT_LOGI(TAG, "UART RX %s len=%u offset=%u hex=%s", kind,
+                   (unsigned)length, (unsigned)offset, hex);
+    }
+}
+
+/* Retain partial frames between polls. Dump discarded spans only when the
+ * parser consumes them, so a fragment kept in io->rx is never logged twice. */
 static void drain_frames(gimbal_io_t *io, uint32_t now)
 {
     size_t previous_bytes = io->used;
@@ -684,12 +765,12 @@ static void drain_frames(gimbal_io_t *io, uint32_t now)
             return;
         }
         io->used += (size_t)count;
-        if (s_gimbal.probe_running)
-            io->probe_rx_bytes += (unsigned)count;
     }
 
     size_t keep = io->used;
     size_t pos = 0;
+    size_t unlogged = 0;
+    const char *discard_kind = "discard";
     while (pos < io->used) {
         const uint8_t *frame = io->rx + pos;
         size_t remaining = io->used - pos;
@@ -702,17 +783,23 @@ static void drain_frames(gimbal_io_t *io, uint32_t now)
                 keep = pos;
             break;
         }
-        bool move = frame[1] == EB521_MOVE_REPLY;
         bool charge = frame[1] == EB521_CHARGE_REPLY;
-        bool echo = s_gimbal.probe_running && frame[1] == EB521_CHARGE;
-        if (!move && !charge && !echo) {
+        bool run = frame[1] == EB521_RUN_REPLY;
+        bool position = frame[1] == EB521_POS_REPLY;
+        if (!charge && !run && !position) {
             ++pos;
             continue;
         }
-        size_t length = remaining >= 4 ? (size_t)frame[2] * 256U + frame[3] + 6U : 0;
-        if (length != 0 && length != 7 && !(move && length == 11)) {
-            if (move && pos + 4 > previous_bytes)
-                bk7259_gimbal_stats_bad_reply(&s_gimbal.stats);
+        size_t header = run || position ? 3U : 4U;
+        size_t length = 0;
+        if (remaining >= header)
+            length = run || position ? frame[2] + 5U : (size_t)frame[2] * 256U + frame[3] + 6U;
+        bool valid_size = run ? length == 14U : position ? length == 9U :
+                          length == 7U;
+        if (length && !valid_size) {
+            discard_kind = "bad-length";
+            if (run && pos + header > previous_bytes)
+                bk7259_gimbal_stats_run_event(&s_gimbal.stats, BK7259_RUN_STAT_BAD, now);
             if (charge && pos + 4 > previous_bytes)
                 bk7259_gimbal_stats_power_bad_reply(&s_gimbal.stats);
             ++pos;
@@ -726,22 +813,34 @@ static void drain_frames(gimbal_io_t *io, uint32_t now)
         }
         uint16_t crc = (uint16_t)frame[length - 2] | (uint16_t)frame[length - 1] << 8;
         if (crc16(frame, length - 2) != crc) {
-            if (move && pos + length > previous_bytes)
-                bk7259_gimbal_stats_bad_reply(&s_gimbal.stats);
+            discard_kind = "bad-crc";
+            if (run && pos + length > previous_bytes)
+                bk7259_gimbal_stats_run_event(&s_gimbal.stats, BK7259_RUN_STAT_BAD, now);
             if (charge && pos + length > previous_bytes)
                 bk7259_gimbal_stats_power_bad_reply(&s_gimbal.stats);
             ++pos;
             continue;
         }
-        if (move)
-            on_move_reply(io, frame, length, now);
-        else if (charge)
+        log_rx_bytes(discard_kind, io->rx + unlogged, pos - unlogged);
+        if (!charge)
+            log_rx_bytes("frame", frame, length);
+        if (position)
+            on_position_reply(io, frame + header, now);
+        else if (run)
+            on_run_reply(io, frame + 3, now);
+        else if (charge) {
+            uint32_t accepted = s_gimbal.stats.snapshot.power.e6_00;
             on_charge_reply(io, frame[4], now);
-        else if (frame[4] == EB521_PROBE_CONTROL)
-            io->probe_echo = true;
+            /* Only a matched successful power acknowledgement is routine. */
+            if (s_gimbal.stats.snapshot.power.e6_00 == accepted)
+                log_rx_bytes("frame", frame, length);
+        }
         pos += length;
+        unlogged = pos;
+        discard_kind = "discard";
         keep = io->used;
     }
+    log_rx_bytes(discard_kind, io->rx + unlogged, keep - unlogged);
     io->used -= keep;
     memmove(io->rx, io->rx + keep, io->used);
 }
@@ -752,300 +851,91 @@ static void service_charge(gimbal_io_t *io, uint32_t now)
         if (now - io->charge_sent_at < CHARGE_ACK_TIMEOUT_MS)
             return;
         io->charge_waiting = false;
-        if (io->charge_wire_control == EB521_PROBE_CONTROL) {
-            s_gimbal.probe_running = false;
-            MYBOT_LOGW(TAG, "UART probe timeout: rx_bytes=%lu echo=%s",
-                       (unsigned long)io->probe_rx_bytes, io->probe_echo ? "seen" : "none");
-        } else {
-            if (io->charge_wire_control == 1)
-                io->on_reply_uncertain = true;
-            else
-                io->off_reply_uncertain = true;
-            if (io->charge_wire_ticket && s_gimbal.charge_off_pending &&
-                io->charge_wire_ticket == s_gimbal.charge_off_ticket)
-                finish_charge_off(io->charge_wire_ticket, -1);
-        }
+        if (io->charge_wire_control == 1)
+            io->on_reply_uncertain = true;
+        else
+            io->off_reply_uncertain = true;
+        if (io->charge_wire_ticket && s_gimbal.charge_off_pending &&
+            io->charge_wire_ticket == s_gimbal.charge_off_ticket)
+            finish_charge_off(io->charge_wire_ticket, -1);
     }
 
     bool stop = s_gimbal.charge_off_pending;
     bool heartbeat = heartbeat_enabled() && (s_gimbal.charge_changed || due(now, io->charge_due));
-    if (!heartbeat && !stop && !s_gimbal.pending_probe)
+    if (!heartbeat && !stop)
         return;
-    if (!tx_ready(io, EB521_CHARGE))
+    if (!tx_ready_for(io, EB521_CHARGE, 7U))
         return;
 
     bool charge_enabled = s_gimbal.settings.charge_enabled && !s_gimbal.charge_locked;
-    uint8_t control = stop ? 0 : heartbeat ? (uint8_t)charge_enabled : EB521_PROBE_CONTROL;
+    uint8_t control = stop ? 0 : (uint8_t)charge_enabled;
     uint32_t ticket = stop ? s_gimbal.charge_off_ticket : 0;
-    if (control == EB521_PROBE_CONTROL) {
-        s_gimbal.pending_probe = false;
-        s_gimbal.probe_running = true;
-        io->probe_echo = false;
-        io->probe_rx_bytes = 0;
-    } else {
-        s_gimbal.charge_changed = control != (uint8_t)charge_enabled;
-    }
-
+    s_gimbal.charge_changed = control != (uint8_t)charge_enabled;
     io->charge_wire_control = control;
     io->charge_wire_ticket = ticket;
     io->charge_waiting = send_frame(io, EB521_CHARGE, &control, 1);
     io->charge_sent_at = io->charge_waiting ? io->last_tx_return_at : rtos_get_time();
-    /* Start each periodic interval at this write; a delayed send must not
-     * bring the following renewal closer. Probes do not renew charging. */
-    if (control != EB521_PROBE_CONTROL)
-        io->charge_due = io->charge_sent_at + CHARGE_PERIOD_MS;
+    /* Start the heartbeat interval at the actual write. */
+    io->charge_due = io->charge_sent_at + CHARGE_PERIOD_MS;
     bk7259_gimbal_stats_power_tx(&s_gimbal.stats, io->charge_sent_at, control, io->charge_waiting);
     if (!io->charge_waiting) {
-        s_gimbal.probe_running = false;
         if (stop)
             finish_charge_off(ticket, -1);
     } else if (control == 1) {
         io->last_on_at = io->charge_sent_at;
-    } else if (control == EB521_PROBE_CONTROL) {
-        MYBOT_LOGI(TAG, "UART probe sent: 03 66 00 01 02 FE D9");
     }
 }
 
-static uint16_t choose_speed(unsigned int delta, uint32_t duration_ms)
-{
-    if (delta == 0)
-        return 20;
-    /* EB521 uses floor(5000 / PPS) milliseconds per degree. Invert
-     * that integer conversion to find the slowest speed that fits. */
-    uint32_t max_ms_per_degree = duration_ms * 10U / delta;
-    uint32_t pps = 5000U / (max_ms_per_degree + 1U) + 1U;
-    return pps <= 1000U ? (uint16_t)pps : 1000U;
-}
-
-static float smooth(float u)
-{
-    if (u < 0) u = 0;
-    if (u > 1) u = 1;
-    return u * u * u * (u * (u * 6.0f - 15.0f) + 10.0f);
-}
-
-static int16_t angle_units(float degrees)
-{
-    float units = degrees * 10.0f;
-    return (int16_t)(units >= 0 ? units + 0.5f : units - 0.5f);
-}
-
-typedef enum { PATH_OPENING, PATH_ANGRY, PATH_SURPRISED } path_kind_t;
-
-typedef struct {
-    int16_t pan;
-    int16_t pitch;
-    uint16_t duration_ms;
-} path_point_t;
-
-static const path_point_t k_opening_path[] = {
-    {35, 0, 250}, {0, 0, 250},
-};
-static const path_point_t k_angry_path[] = {
-    {80, 0, 300}, {-80, 0, 500}, {0, 0, 410},
-};
-static const path_point_t k_surprised_path[] = {
-    {300, 0, 800}, {300, 0, 300}, {0, 0, 650},
-};
-
-static const path_point_t *path_points(path_kind_t kind, size_t *count)
-{
-    switch (kind) {
-    case PATH_OPENING:
-        *count = sizeof(k_opening_path) / sizeof(k_opening_path[0]);
-        return k_opening_path;
-    case PATH_ANGRY:
-        *count = sizeof(k_angry_path) / sizeof(k_angry_path[0]);
-        return k_angry_path;
-    case PATH_SURPRISED:
-        *count = sizeof(k_surprised_path) / sizeof(k_surprised_path[0]);
-        return k_surprised_path;
-    }
-    *count = 0;
-    return NULL;
-}
-
-static uint32_t scene_duration(bk7259_gimbal_scene_t scene)
-{
-    if (scene == BK7259_GIMBAL_SCENE_HAPPY)
-        return 2000;
-    if (scene == BK7259_GIMBAL_SCENE_SAD)
-        return 3000;
-
-    size_t count;
-    const path_point_t *points = path_points(
-        scene == BK7259_GIMBAL_SCENE_ANGRY ? PATH_ANGRY : PATH_SURPRISED, &count);
-    uint32_t duration = 0;
-    for (size_t i = 0; i < count; ++i)
-        duration += points[i].duration_ms;
-    return duration;
-}
-
-static void scene_sample(bk7259_gimbal_scene_t scene, uint32_t time,
-                         int16_t *pan, int16_t *pitch)
-{
-    *pan = 0;
-    *pitch = 0;
-    if (scene == BK7259_GIMBAL_SCENE_HAPPY) {
-        float fade_in = smooth((float)time / MOTION_BLEND_MS);
-        float fade_out = smooth((float)(2000U - time) / MOTION_BLEND_MS);
-        *pan = angle_units(6.0f * fade_in * fade_out *
-                           sinf(2.0f * 3.14159265359f * 0.8f * time / 1000.0f));
-    } else if (scene == BK7259_GIMBAL_SCENE_SAD) {
-        *pitch = angle_units(10.0f * smooth(time / 3000.0f));
-    }
-}
+typedef enum { RUN_DEFERRED, RUN_SENT, RUN_TX_FAILED } run_submission_t;
+static run_submission_t submit_one_step(gimbal_io_t *io, bk7259_run_kind_t kind,
+                                        int16_t pan, int16_t pitch, uint16_t duration);
 
 static void service_home(gimbal_io_t *io, uint32_t now)
 {
-    /* E1 does not identify its request. Drain replies to the one-shot home
-     * before sending a new home that can unlock motion on re-enable. */
-    if (io->disable_home_sent && now - io->home_sent_at <= HOME_RESPONSE_MS)
+    if (s_gimbal.run.id || !due(now, io->home_due))
         return;
-    io->disable_home_sent = false;
-    if (!due(now, io->home_due) || !tx_ready(io, EB521_MOVE))
+    bool disabling = s_gimbal.disable_home_pending;
+    position_state_t position = check_center_position(io, now);
+    if (position == POSITION_CENTERED) {
+        consume_position(io);
+        /* The settings-off path finishes the check without reopening motion. */
+        s_gimbal.disable_home_pending = false;
+        if (s_gimbal.settings.motion_enabled)
+            confirm_home(io);
         return;
-    io->home_due = now + HOME_PERIOD_MS;
-    /* Drop a stale partial motion reply at the new home boundary. Keep other
-     * fragments because a charge reply can arrive in parallel with motion. */
-    if (io->used >= 2 && io->rx[1] == EB521_MOVE_REPLY)
-        io->used = 0;
-    if (send_home(io)) {
-        io->home_waiting = true;
-        io->home_sent_at = io->last_tx_return_at;
-        io->home_accepts_short_reply = !io->home_needs_fence || io->home_has_fence || io->home_sent;
-        io->home_sent = true;
-    } else {
-        io->home_waiting = false;
+    }
+    if (position != POSITION_OFF_CENTER)
+        return;
+    io->pose_pan = io->position_pan;
+    io->pose_pitch = io->position_pitch;
+    run_submission_t result = submit_one_step(io, BK7259_RUN_HOME, 0, 0, RUN_HOME_MOVE_MS);
+    if (result == RUN_DEFERRED)
+        return;
+    consume_position(io);
+    io->home_due = rtos_get_time() + HOME_PERIOD_MS;
+    if (disabling) {
+        s_gimbal.disable_home_pending = false;
+        MYBOT_LOGI(TAG, "servo control disabled: off-center; home attempted");
     }
 }
 
-static void reset_path(gimbal_io_t *io, int16_t pan, int16_t pitch)
-{
-    io->path_elapsed_ms = 0;
-    io->path_start_pan = pan;
-    io->path_start_pitch = pitch;
-    io->path_segment = 0;
-}
-
-static uint32_t path_segment_duration(const gimbal_io_t *io, const path_point_t *point)
-{
-    unsigned int pan_distance = (unsigned int)abs(point->pan - io->path_start_pan);
-    unsigned int pitch_distance = (unsigned int)abs(point->pitch - io->path_start_pitch);
-    unsigned int distance = pan_distance > pitch_distance ? pan_distance : pitch_distance;
-    /* At 18 ms/degree, quintic peak speed stays near 104 degrees/s even
-     * when the new path starts far from its first target. */
-    uint32_t minimum = (distance * 18U + 9U) / 10U;
-    return minimum > point->duration_ms ? minimum : point->duration_ms;
-}
-
-static bool path_target(const gimbal_io_t *io, path_kind_t kind,
-                        int16_t *pan, int16_t *pitch, uint32_t *interval)
-{
-    size_t count;
-    const path_point_t *points = path_points(kind, &count);
-    if (io->path_segment >= count)
-        return false;
-
-    const path_point_t *point = &points[io->path_segment];
-    uint32_t duration = path_segment_duration(io, point);
-    uint32_t remaining = duration - io->path_elapsed_ms;
-    bool hold = io->path_start_pan == point->pan && io->path_start_pitch == point->pitch;
-    /* Merge a short remainder into the last sample so it ends exactly on
-     * the keyframe while keeping at least 100 ms between submissions. */
-    *interval = hold || remaining < 2U * CONTROL_PERIOD_MS ? remaining : CONTROL_PERIOD_MS;
-    float eased = smooth((float)(io->path_elapsed_ms + *interval) / duration);
-    *pan = angle_units((io->path_start_pan + (point->pan - io->path_start_pan) * eased) / 10.0f);
-    *pitch = angle_units((io->path_start_pitch + (point->pitch - io->path_start_pitch) * eased) / 10.0f);
-    return true;
-}
-
-/* Consume each planned point once, including a failed local write. */
-static void advance_path(gimbal_io_t *io, path_kind_t kind, uint32_t interval)
-{
-    size_t count;
-    const path_point_t *points = path_points(kind, &count);
-    if (io->path_segment >= count)
-        return;
-
-    const path_point_t *point = &points[io->path_segment];
-    uint32_t remaining = path_segment_duration(io, point) - io->path_elapsed_ms;
-    if (interval < remaining) {
-        io->path_elapsed_ms += interval;
-        return;
-    }
-    ++io->path_segment;
-    io->path_elapsed_ms = 0;
-    io->path_start_pan = point->pan;
-    io->path_start_pitch = point->pitch;
-}
-
-static void scene_target(bk7259_gimbal_scene_t scene, uint32_t elapsed,
-                         int16_t *pan, int16_t *pitch, uint32_t *interval)
-{
-    uint32_t duration = scene_duration(scene);
-    *interval = CONTROL_PERIOD_MS;
-    if (elapsed < duration) {
-        uint32_t sample = elapsed + CONTROL_PERIOD_MS;
-        if (sample > duration)
-            sample = duration;
-        scene_sample(scene, sample, pan, pitch);
-        return;
-    }
-    scene_sample(scene, duration, pan, pitch);
-    unsigned int distance = (unsigned int)abs(*pan);
-    if ((unsigned int)abs(*pitch) > distance)
-        distance = (unsigned int)abs(*pitch);
-    uint32_t return_ms = CENTER_TIME_MS + distance * 13U / 10U;
-    uint32_t tail = elapsed - duration + CONTROL_PERIOD_MS;
-    float remaining = 1.0f - smooth((float)tail / return_ms);
-    *pan = angle_units(*pan * remaining / 10.0f);
-    *pitch = angle_units(*pitch * remaining / 10.0f);
-}
-
-static int16_t step_toward(int16_t current, int16_t target, int step)
-{
-    if (target - current > step)
-        return current + step;
-    if (current - target > step)
-        return current - step;
-    return target;
-}
-
-static int16_t clamp_angle(int16_t angle, int16_t minimum, int16_t maximum)
-{
-    if (angle < minimum)
-        return minimum;
-    if (angle > maximum)
-        return maximum;
-    return angle;
-}
-
-static void start_blend(gimbal_io_t *io, const motion_request_t *request, uint32_t now,
-                        int16_t pan, int16_t pitch)
-{
-    io->blend_at = now;
-    io->blend_ms = MOTION_BLEND_MS;
-    io->blend_pan = pan;
-    io->blend_pitch = pitch;
-    if (request->kind == MOTION_TARGET) {
-        unsigned int pan_distance = (unsigned int)abs(request->target.pan - pan);
-        unsigned int pitch_distance = (unsigned int)abs(request->target.pitch - pitch);
-        unsigned int distance = pan_distance > pitch_distance ? pan_distance : pitch_distance;
-        /* Quintic peak rate is 1.875 times average. Longer moves get extra
-         * time so the motor can follow the transition without a final jump. */
-        uint32_t duration = distance * 18U / 10U;
-        if (duration > io->blend_ms)
-            io->blend_ms = duration;
-    }
-}
-
-static bool submit_planned_move(gimbal_io_t *io, int16_t pan, int16_t pitch,
-                                int16_t estimated_pan, int16_t estimated_pitch,
-                                uint32_t interval, unsigned int rate)
+static run_submission_t submit_planned_move(gimbal_io_t *io, int16_t pan, int16_t pitch,
+                                            int16_t estimated_pan, int16_t estimated_pitch,
+                                            uint32_t interval, unsigned int rate)
 {
     unsigned int pan_distance = (unsigned int)abs(pan - estimated_pan);
     unsigned int pitch_distance = (unsigned int)abs(pitch - estimated_pitch);
+    if (s_gimbal.run.replacing_id) {
+        /* The last EA reports a start pose, while the bottom board executes
+         * later waypoints autonomously. Budget a takeover from its full range. */
+        const bk7259_run_plan_t *plan = &s_gimbal.run.plan;
+        unsigned pan_low = (unsigned)abs(pan - plan->pan_min);
+        unsigned pan_high = (unsigned)abs(pan - plan->pan_max);
+        unsigned pitch_low = (unsigned)abs(pitch - plan->pitch_min);
+        unsigned pitch_high = (unsigned)abs(pitch - plan->pitch_max);
+        pan_distance = pan_low > pan_high ? pan_low : pan_high;
+        pitch_distance = pitch_low > pitch_high ? pitch_low : pitch_high;
+    }
     unsigned int distance = pan_distance > pitch_distance ? pan_distance : pitch_distance;
     /* EB521 executes an integer number of milliseconds per degree. Round
      * that bound up so a catch-up move also respects the configured rate. */
@@ -1053,183 +943,162 @@ static bool submit_planned_move(gimbal_io_t *io, int16_t pan, int16_t pitch,
     uint32_t travel_ms = (distance * min_ms_per_degree + 9U) / 10U;
     if (travel_ms < interval)
         travel_ms = interval;
-    uint16_t pan_speed = choose_speed(pan_distance, travel_ms);
-    uint16_t pitch_speed = choose_speed(pitch_distance, travel_ms);
-    uint32_t window = arrival_window(pan_distance, pitch_distance, pan_speed, pitch_speed);
-    bool submitted = send_move(io, BK7259_GIMBAL_STATS_NORMAL, pan, pitch, pan_speed, pitch_speed, window);
-    uint32_t attempted_at = submitted ? io->last_tx_return_at : rtos_get_time();
-    io->motion_due = attempted_at + (submitted ? travel_ms : interval);
-    if (submitted) {
-        await_motion_arrival(io, pan, pitch, pan_speed, pitch_speed, window);
-    } else {
-        io->has_motion_attempt = true;
-        io->motion_attempt_at = attempted_at;
-    }
-    return submitted;
+    return submit_one_step(io, BK7259_RUN_TARGET, pan, pitch, (uint16_t)travel_ms);
 }
 
-/* Thinking has one endpoint. Listening starts at center and alternates down
- * and back; its next nod stays anchored to the start of the listening phase. */
-static void service_dialogue_leg(gimbal_io_t *io, uint32_t now, bool changed,
-                                 int16_t estimated_pan, int16_t estimated_pitch)
+/* A center preparation for a dialogue phase is an ordinary move, with its
+ * own phase timing. It shares the same fresh-position gate as dedicated home. */
+static run_submission_t prepare_dialogue_center(gimbal_io_t *io, uint32_t now, uint32_t duration,
+                                                 unsigned int rate)
 {
-    bool thinking = s_gimbal.phase == BK7259_GIMBAL_PHASE_THINKING;
-    bool down = !thinking && !changed && io->planned_pitch == 0;
-    int16_t pan = thinking ? 120 : 0;
-    int16_t pitch = down ? 30 : 0;
-    uint32_t duration = thinking ? THINKING_TURN_MS : LISTENING_LEG_MS;
+    position_state_t position = check_center_position(io, now);
+    if (position == POSITION_CENTERED) {
+        consume_position(io);
+        io->confirmed_at_center = true;
+        io->pose_pan = 0;
+        io->pose_pitch = 0;
+        s_gimbal.run.replacing_id = 0;
+        return RUN_SENT;
+    }
+    if (position != POSITION_OFF_CENTER)
+        return RUN_DEFERRED;
+    run_submission_t result = submit_planned_move(io, 0, 0, io->position_pan, io->position_pitch,
+                                                  duration, rate);
+    if (result != RUN_DEFERRED)
+        consume_position(io);
+    return result;
+}
 
-    /* A phase takeover can find the previous goal still moving away from
-     * the estimated pose. Send the new endpoint even if that pose is zero. */
-    if (thinking || !changed || estimated_pan || estimated_pitch ||
-        io->pose_pan.target || io->pose_pitch.target)
-        submit_planned_move(io, pan, pitch, estimated_pan, estimated_pitch, duration,
-                            DIALOGUE_MAX_STEP * 1000U / CONTROL_PERIOD_MS);
-    io->planned_pan = pan;
-    io->planned_pitch = pitch;
-    io->target_attempted = thinking;
-    if (down)
-        io->motion_due = now + CONTROL_PERIOD_MS;
-    else if (!thinking)
-        io->motion_due = now + LISTENING_INTERVAL_MS - ((now - s_gimbal.phase_at) % LISTENING_INTERVAL_MS);
+static run_submission_t submit_action(gimbal_io_t *io, bk7259_run_kind_t kind,
+                                     int16_t pan, int16_t pitch, const bk7259_run_step_t *single)
+{
+    uint8_t payload[FRAME_BYTES - 5U];
+    uint8_t id = (uint8_t)(s_last_run_id + 1U);
+    if (!id)
+        id = 1;
+    bk7259_run_plan_t plan;
+    size_t size = single ? bk7259_run_encode_steps(single, 1, id, pan, pitch, payload, sizeof(payload), &plan) :
+                           bk7259_run_encode(kind, id, pan, pitch, payload, sizeof(payload), &plan);
+    if (size && !tx_ready_for(io, EB521_RUN, size + 5U))
+        return RUN_DEFERRED;
+
+    s_last_run_id = id;
+    bool sent = size && send_frame(io, EB521_RUN, payload, size);
+    uint32_t at = sent ? io->last_tx_return_at : rtos_get_time();
+    bk7259_gimbal_stats_run_tx(&s_gimbal.stats, id, at, sent);
+    if (!sent) {
+        MYBOT_LOGW(TAG, "RUN TX failed id=%u kind=%s; centering", id, run_name(kind));
+        if (kind != BK7259_RUN_HOME) {
+            if (kind == BK7259_RUN_LIMIT_STEP && limit_running())
+                limit_step()->result = BK7259_GIMBAL_LIMIT_TX_FAILED;
+            recover_home(at);
+            s_gimbal.motion.kind = MOTION_NONE;
+        }
+        return RUN_TX_FAILED;
+    }
+    MYBOT_LOGI(TAG, "RUN TX id=%u kind=%s replaces=%u steps=%u repeats=%u end=%d,%d nominal=%lu ms",
+               id, run_name(kind), s_gimbal.run.replacing_id, plan.steps, plan.repeats,
+               plan.pan, plan.pitch, (unsigned long)plan.duration_ms);
+    if (s_gimbal.run.replacing_id) {
+        include_run_pose(&plan, s_gimbal.run.plan.pan_min, s_gimbal.run.plan.pitch_min);
+        include_run_pose(&plan, s_gimbal.run.plan.pan_max, s_gimbal.run.plan.pitch_max);
+    }
+    s_gimbal.run.id = id;
+    s_gimbal.run.kind = kind;
+    s_gimbal.run.revision = kind == BK7259_RUN_HOME ? s_gimbal.home_ticket : s_gimbal.motion.revision;
+    s_gimbal.run.plan = plan;
+    s_gimbal.run.started = false;
+    s_gimbal.run.sent_at = at;
+    s_gimbal.run.replacing_id = 0;
+    io->confirmed_at_center = false;
+    io->has_motion_attempt = true;
+    io->motion_attempt_at = at;
+    io->pose_pan = pan;
+    io->pose_pitch = pitch;
+    return RUN_SENT;
+}
+
+static void submit_run(gimbal_io_t *io, bk7259_run_kind_t kind, int16_t pan, int16_t pitch)
+{
+    (void)submit_action(io, kind, pan, pitch, NULL);
+}
+
+static run_submission_t submit_one_step(gimbal_io_t *io, bk7259_run_kind_t kind,
+                                        int16_t pan, int16_t pitch, uint16_t duration)
+{
+    int16_t from_pan = io->pose_pan, from_pitch = io->pose_pitch;
+    bk7259_run_step_t step = {3, pan, pitch, duration, 0};
+    return submit_action(io, kind, from_pan, from_pitch, &step);
 }
 
 static void service_motion(gimbal_io_t *io, uint32_t now)
 {
-    cancel_superseded_motion(io, now);
-    /* RX has already been drained this turn. On expiry the trajectory
-     * continues from its next sample; the previous frame is never retried. */
-    if (io->waiting_motion_ack) {
-        if (now - io->motion_attempt_at < io->motion_arrival_window_ms)
-            return;
-        bk7259_gimbal_stats_expire_arrival(&s_gimbal.stats, io->motion_attempt_at);
-        io->waiting_motion_ack = false;
-    }
+    if (s_gimbal.run.id)
+        return;
     const motion_request_t *request = &s_gimbal.motion;
-    bool changed = io->motion_revision != request->revision;
+    uint32_t previous_revision = io->motion_revision;
+    bool changed = previous_revision != request->revision;
     if (request->kind == MOTION_NONE ||
         (!changed && (io->target_attempted || !due(now, io->motion_due))) ||
-        (io->has_motion_attempt && now - io->motion_attempt_at < CONTROL_PERIOD_MS) ||
-        !tx_ready(io, EB521_MOVE))
+        (io->has_motion_attempt && now - io->motion_attempt_at < CONTROL_PERIOD_MS))
         return;
 
-    /* Sample only once the new revision actually has a transmit slot. The
-     * last command can still move the axes while we wait for either guard. */
     now = rtos_get_time();
-    int16_t estimated_pan, estimated_pitch;
-    estimate_pose(io, now, &estimated_pan, &estimated_pitch);
+    int16_t estimated_pan = io->pose_pan, estimated_pitch = io->pose_pitch;
     if (changed) {
         io->motion_revision = request->revision;
+        /* A longer RUN may yield this slot to an imminently due heartbeat.
+         * Retry at the next safe slot, not at the prior phase's due time. */
+        io->motion_due = now;
         io->target_attempted = false;
-        io->attempted_point = false;
-        io->planned_pan = estimated_pan;
-        io->planned_pitch = estimated_pitch;
         io->opening = s_gimbal.opening_pending;
-        reset_path(io, estimated_pan, estimated_pitch);
-        start_blend(io, request, now, estimated_pan, estimated_pitch);
     }
 
-    uint32_t interval = CONTROL_PERIOD_MS;
-    int16_t pan = 0, pitch = 0;
-    bool scene_returned = false;
-    bool keyed = false;
-    path_kind_t path = PATH_OPENING;
-    uint32_t elapsed = now - request->started_at;
-    switch (request->kind) {
-    case MOTION_TARGET:
-        pan = request->target.pan;
-        pitch = request->target.pitch;
-        break;
-    case MOTION_SCENE:
-        if (request->scene == BK7259_GIMBAL_SCENE_ANGRY || request->scene == BK7259_GIMBAL_SCENE_SURPRISED) {
-            path = request->scene == BK7259_GIMBAL_SCENE_ANGRY ? PATH_ANGRY : PATH_SURPRISED;
-            keyed = path_target(io, path, &pan, &pitch, &interval);
-            if (!keyed) {
-                start_home();
-                return;
+    if (request->kind == MOTION_SCENE) {
+        static const bk7259_run_kind_t scene_runs[] = {
+            [BK7259_GIMBAL_SCENE_HAPPY] = BK7259_RUN_HAPPY,
+            [BK7259_GIMBAL_SCENE_SAD] = BK7259_RUN_SAD,
+            [BK7259_GIMBAL_SCENE_ANGRY] = BK7259_RUN_ANGRY,
+            [BK7259_GIMBAL_SCENE_SURPRISED] = BK7259_RUN_SURPRISED,
+        };
+        submit_run(io, scene_runs[request->scene], estimated_pan, estimated_pitch);
+        return;
+    }
+    if (request->kind == MOTION_DIALOGUE && (io->opening || s_gimbal.phase == BK7259_GIMBAL_PHASE_SPEAKING)) {
+        submit_run(io, io->opening ? BK7259_RUN_OPENING : BK7259_RUN_SPEAKING, estimated_pan, estimated_pitch);
+        return;
+    }
+
+    unsigned int dialogue_rate = DIALOGUE_MAX_STEP * 1000U / CONTROL_PERIOD_MS;
+    if (request->kind == MOTION_DIALOGUE && s_gimbal.phase == BK7259_GIMBAL_PHASE_LISTENING) {
+        if (changed) {
+            if (estimated_pan || estimated_pitch ||
+                s_gimbal.run.replacing_id) {
+                run_submission_t sent = prepare_dialogue_center(io, now, LISTENING_LEG_MS, dialogue_rate);
+                if (sent == RUN_DEFERRED) {
+                    io->motion_revision = previous_revision;
+                    return;
+                }
+                if (sent == RUN_TX_FAILED && s_gimbal.run.replacing_id) {
+                    recover_home(now);
+                    return;
+                }
             }
+            io->motion_due = now + LISTENING_INTERVAL_MS - ((now - s_gimbal.phase_at) % LISTENING_INTERVAL_MS);
         } else {
-            scene_target(request->scene, elapsed, &pan, &pitch, &interval);
-            scene_returned = elapsed >= scene_duration(request->scene) && pan == 0 && pitch == 0;
+            submit_run(io, BK7259_RUN_LISTENING, estimated_pan, estimated_pitch);
         }
-        break;
-    case MOTION_DIALOGUE:
-        if (s_gimbal.phase == BK7259_GIMBAL_PHASE_THINKING || s_gimbal.phase == BK7259_GIMBAL_PHASE_LISTENING) {
-            service_dialogue_leg(io, now, changed, estimated_pan, estimated_pitch);
-            return;
-        }
-        if (io->opening) {
-            keyed = path_target(io, path, &pan, &pitch, &interval);
-            if (!keyed) {
-                io->opening = false;
-                s_gimbal.opening_pending = false;
-                start_blend(io, request, now, estimated_pan, estimated_pitch);
-            }
-        }
-        if (!keyed) {
-            if (s_gimbal.phase == BK7259_GIMBAL_PHASE_SPEAKING) {
-                uint32_t phase_ms = (now - s_gimbal.phase_at) % SPEAKING_PERIOD_MS;
-                pan = angle_units(6.0f * sinf(2.0f * 3.14159265359f * phase_ms / SPEAKING_PERIOD_MS));
-            } else {
-                interval = IDLE_WAIT_MS;
-            }
-        }
-        break;
-    case MOTION_NONE:
         return;
     }
 
-    bool explicit_target = request->kind == MOTION_TARGET;
-    uint32_t blending = now - io->blend_at;
-    if (!keyed && blending < io->blend_ms) {
-        float phase = (float)blending / io->blend_ms;
-        float eased = smooth(phase);
-        pan = angle_units((io->blend_pan + (pan - io->blend_pan) * eased) / 10.0f);
-        pitch = angle_units((io->blend_pitch + (pitch - io->blend_pitch) * eased) / 10.0f);
-        if (interval > CONTROL_PERIOD_MS)
-            interval = CONTROL_PERIOD_MS;
-    }
-    pan = clamp_angle(pan, -PAN_LIMIT, PAN_LIMIT);
-    pitch = clamp_angle(pitch, PITCH_UP_LIMIT, PITCH_DOWN_LIMIT);
-    if (!keyed && (pan != io->planned_pan || pitch != io->planned_pitch) && interval > CONTROL_PERIOD_MS)
-        interval = CONTROL_PERIOD_MS;
-    if (interval < CONTROL_PERIOD_MS)
-        interval = CONTROL_PERIOD_MS;
-    if (!keyed) {
-        int maximum_step = (int)(MOTION_LIMIT_TENTHS_PER_S * CONTROL_PERIOD_MS / 1000U);
-        if (request->kind == MOTION_DIALOGUE)
-            maximum_step = DIALOGUE_MAX_STEP;
-        pan = step_toward(io->planned_pan, pan, maximum_step);
-        pitch = step_toward(io->planned_pitch, pitch, maximum_step);
-    }
-    if (scene_returned && pan == 0 && pitch == 0) {
-        start_home();
-        return;
-    }
-    bool terminal_target = explicit_target && pan == request->target.pan && pitch == request->target.pitch;
-    bool same_point = pan == io->planned_pan && pitch == io->planned_pitch;
-    bool last_goal_matches = pan == io->pose_pan.target && pitch == io->pose_pitch.target;
-    io->planned_pan = pan;
-    io->planned_pitch = pitch;
-    io->motion_due = now + interval;
-    if (keyed)
-        advance_path(io, path, interval);
-    /* A plateau after a failed sample must not implicitly resend it. On a
-     * takeover, send a hold at the estimated pose if the old goal differs. */
-    if (!terminal_target && same_point && (io->attempted_point || last_goal_matches))
-        return;
-
-    unsigned int rate = request->kind == MOTION_DIALOGUE && !keyed
-                        ? DIALOGUE_MAX_STEP * 1000U / CONTROL_PERIOD_MS : MOTION_LIMIT_TENTHS_PER_S;
-    io->attempted_point = true;
-    io->target_attempted = terminal_target;
-    bool submitted = submit_planned_move(io, pan, pitch, estimated_pan, estimated_pitch, interval, rate);
-    if (terminal_target) {
-        if (submitted)
-            MYBOT_LOGI(TAG, "absolute movement sent: pan=%d pitch=%d", pan, pitch);
-        else
-            MYBOT_LOGW(TAG, "absolute target not submitted: pan=%d pitch=%d", pan, pitch);
-    }
+    bool thinking = request->kind == MOTION_DIALOGUE && s_gimbal.phase == BK7259_GIMBAL_PHASE_THINKING;
+    int16_t pan = thinking ? 120 : request->kind == MOTION_TARGET ? request->target.pan : 0;
+    int16_t pitch = request->kind == MOTION_TARGET ? request->target.pitch : 0;
+    uint32_t duration = thinking ? THINKING_TURN_MS : MOTION_BLEND_MS;
+    run_submission_t result = pan || pitch
+        ? submit_planned_move(io, pan, pitch, estimated_pan, estimated_pitch, duration, dialogue_rate)
+        : prepare_dialogue_center(io, now, duration, dialogue_rate);
+    io->target_attempted = result != RUN_DEFERRED;
 }
 
 /* Timed dialogue stages drive the same mailbox transitions as live dialogue.
@@ -1263,8 +1132,8 @@ static void enter_test_stage(bk7259_gimbal_test_stage_t stage, uint32_t now)
         update_dialogue(false, BK7259_GIMBAL_PHASE_NEUTRAL, now);
     } else {
         bk7259_gimbal_scene_t scene = scenes[stage - BK7259_GIMBAL_TEST_HAPPY];
-        queue_scene(scene, now);
-        s_gimbal.test.due_at += scene_duration(scene);
+        queue_scene(scene);
+        s_gimbal.test.due_at += 4000U; /* Includes the longest preset trajectory. */
     }
 }
 
@@ -1276,23 +1145,6 @@ static void reset_stats_window(uint32_t now)
     s_gimbal.stats_has_tx = false;
 }
 
-/* Absolute angles in tenths of a degree. On a corner-to-corner stroke,
- * 180 degrees of pan at 1000 PPS and 45 degrees of pitch at 250 PPS both take 900 ms. */
-static const struct {
-    int16_t pan, pitch;
-    uint16_t pitch_pps;
-} k_limit_targets[BK7259_GIMBAL_LIMIT_STEP_COUNT] = {
-    {0, -300, LIMIT_PPS}, {0, 0, LIMIT_PPS},
-    {0,  150, LIMIT_PPS}, {0, 0, LIMIT_PPS},
-    {-900, 0, LIMIT_PPS}, {0, 0, LIMIT_PPS},
-    { 900, 0, LIMIT_PPS}, {0, 0, LIMIT_PPS},
-    {-900, -300, LIMIT_PPS}, { 900,  150, LIMIT_DIAGONAL_PITCH_PPS},
-    { 900, -300, LIMIT_PPS}, {-900,  150, LIMIT_DIAGONAL_PITCH_PPS},
-    { 900,  150, LIMIT_PPS}, {-900, -300, LIMIT_DIAGONAL_PITCH_PPS},
-    {-900,  150, LIMIT_PPS}, { 900, -300, LIMIT_DIAGONAL_PITCH_PPS},
-    {0, 0, LIMIT_PPS},
-};
-
 static void service_limit_test(gimbal_io_t *io, uint32_t now)
 {
     bk7259_gimbal_limit_step_t *step = limit_step();
@@ -1300,9 +1152,7 @@ static void service_limit_test(gimbal_io_t *io, uint32_t now)
         /* RX has already been drained, including replies at the deadline. */
         if ((int32_t)(now - s_gimbal.test.due_at) <= 0)
             return;
-        step->result = BK7259_GIMBAL_LIMIT_TIMEOUT;
-        bk7259_gimbal_stats_expire_arrival(&s_gimbal.stats, s_gimbal.test.limit_sent_at);
-        recover_home(now);
+        fail_run(now, BK7259_RUN_STAT_TIMEOUT, false);
         return;
     }
     if (step->result == BK7259_GIMBAL_LIMIT_REACHED) {
@@ -1314,25 +1164,43 @@ static void service_limit_test(gimbal_io_t *io, uint32_t now)
         }
         ++s_gimbal.test.limit_index;
         step = limit_step();
+        s_gimbal.test.due_at = now + TEST_HOME_TIMEOUT_MS;
     }
-    if (!tx_ready(io, EB521_MOVE))
-        return;
-    /* Each step begins at a confirmed endpoint, including the initial center. */
-    unsigned pan_distance = (unsigned)abs(step->pan - io->pose_pan.target);
-    unsigned pitch_distance = (unsigned)abs(step->pitch - io->pose_pitch.target);
-    uint32_t window = arrival_window(pan_distance, pitch_distance, step->pan_pps, step->pitch_pps);
-    if (!write_move(io, BK7259_GIMBAL_STATS_NORMAL, step->pan, step->pitch,
-                    step->pan_pps, step->pitch_pps, window)) {
-        step->result = BK7259_GIMBAL_LIMIT_TX_FAILED;
-        recover_home(rtos_get_time());
-        return;
+    if (!step->pan && !step->pitch) {
+        if (due(now, s_gimbal.test.due_at)) {
+            step->result = BK7259_GIMBAL_LIMIT_TIMEOUT;
+            recover_home(now);
+            return;
+        }
+        position_state_t position = check_center_position(io, now);
+        if (position == POSITION_CENTERED) {
+            consume_position(io);
+            io->confirmed_at_center = true;
+            io->pose_pan = 0;
+            io->pose_pitch = 0;
+            step->result = BK7259_GIMBAL_LIMIT_REACHED;
+            s_gimbal.test.due_at = now + LIMIT_DWELL_MS;
+            return;
+        }
+        if (position != POSITION_OFF_CENTER)
+            return;
+        io->pose_pan = io->position_pan;
+        io->pose_pitch = io->position_pitch;
     }
-    step->tx = 1;
-    step->result = BK7259_GIMBAL_LIMIT_PENDING;
-    s_gimbal.test.limit_sent_at = io->last_tx_return_at;
-    s_gimbal.test.due_at = io->last_tx_return_at + window;
-    io->motion_revision = s_gimbal.motion.revision;
-    await_motion_arrival(io, step->pan, step->pitch, step->pan_pps, step->pitch_pps, window);
+    unsigned pan_distance = (unsigned)abs(step->pan - io->pose_pan);
+    unsigned pitch_distance = (unsigned)abs(step->pitch - io->pose_pitch);
+    uint32_t pan_ms = (pan_distance * (5000U / step->pan_pps) + 9U) / 10U;
+    uint32_t pitch_ms = (pitch_distance * (5000U / step->pitch_pps) + 9U) / 10U;
+    uint16_t duration = (uint16_t)(pan_ms > pitch_ms ? pan_ms : pitch_ms);
+    run_submission_t result = submit_one_step(io, BK7259_RUN_LIMIT_STEP, step->pan, step->pitch, duration);
+    if (result != RUN_DEFERRED && !step->pan && !step->pitch)
+        consume_position(io);
+    if (result == RUN_SENT) {
+        step->tx = 1;
+        step->result = BK7259_GIMBAL_LIMIT_PENDING;
+        s_gimbal.test.due_at = s_gimbal.run.sent_at +
+            arrival_window(pan_distance, pitch_distance, step->pan_pps, step->pitch_pps);
+    }
 }
 
 static void service_test(gimbal_io_t *io, uint32_t now)
@@ -1353,7 +1221,7 @@ static void service_test(gimbal_io_t *io, uint32_t now)
             finish_test(BK7259_GIMBAL_TEST_INTERRUPTED, now);
             return;
         }
-        if (s_gimbal.test.result.limit_test && !io->confirmed_at_center) {
+        if ((s_gimbal.test.result.limit_test || s_gimbal.test.result.limit_run_batch) && !io->confirmed_at_center) {
             start_home();
             s_gimbal.test.expected_home = s_gimbal.home_ticket;
             s_gimbal.test.due_at = now + TEST_HOME_TIMEOUT_MS;
@@ -1361,13 +1229,20 @@ static void service_test(gimbal_io_t *io, uint32_t now)
         }
         reset_stats_window(now);
         s_gimbal.test.state = BK7259_GIMBAL_TEST_RUNNING;
-        if (s_gimbal.test.result.limit_test) {
+        if (s_gimbal.test.result.limit_run_batch) {
+            s_gimbal.stats.snapshot.limit_run_batch = true;
+        } else if (s_gimbal.test.result.limit_test) {
             s_gimbal.stats.snapshot.limit_test = true;
             memcpy(s_gimbal.stats.snapshot.limit_steps, s_gimbal.test.result.limit_steps,
                    sizeof(s_gimbal.stats.snapshot.limit_steps));
         } else {
             enter_test_stage(BK7259_GIMBAL_TEST_OPENING, now);
         }
+        return;
+    }
+    if (s_gimbal.test.result.limit_run_batch) {
+        if (!s_gimbal.run.id)
+            submit_run(io, BK7259_RUN_LIMIT, 0, 0);
         return;
     }
     if (limit_running()) {
@@ -1393,11 +1268,7 @@ static void service_test(gimbal_io_t *io, uint32_t now)
     }
     if (stage == BK7259_GIMBAL_TEST_SURPRISED) {
         bk7259_gimbal_stats_tick(&s_gimbal.stats, now);
-        if (!s_gimbal.stats.snapshot.groups[BK7259_GIMBAL_STATS_NORMAL].pending &&
-            !s_gimbal.stats.snapshot.groups[BK7259_GIMBAL_STATS_NORMAL].arrival.pending &&
-            !s_gimbal.stats.snapshot.groups[BK7259_GIMBAL_STATS_HOME].pending &&
-            !s_gimbal.stats.snapshot.groups[BK7259_GIMBAL_STATS_HOME].arrival.pending &&
-            !s_gimbal.stats.snapshot.power.groups[BK7259_GIMBAL_POWER_STOP].pending &&
+        if (!s_gimbal.stats.snapshot.power.groups[BK7259_GIMBAL_POWER_STOP].pending &&
             !s_gimbal.stats.snapshot.power.groups[BK7259_GIMBAL_POWER_REQUEST].pending)
             finish_test(BK7259_GIMBAL_TEST_COMPLETED, now);
         return;
@@ -1415,23 +1286,17 @@ static void worker(void *arg)
         if (rtos_lock_mutex(&s_lock) != BK_OK)
             break;
         uint32_t now = rtos_get_time();
-        if (io.recent_ordinary_zero && now - io.ordinary_zero_at > HOME_RESPONSE_MS)
-            io.recent_ordinary_zero = false;
         if (now - io.stats_tick_at >= 1000U) {
             io.stats_tick_at = now;
             bk7259_gimbal_stats_tick(&s_gimbal.stats, now);
         }
         sync_home(&io, now);
         drain_frames(&io, now);
-        if (s_gimbal.disable_home_pending && tx_ready(&io, EB521_MOVE)) {
-            s_gimbal.disable_home_pending = false;
-            if (send_home(&io)) {
-                io.disable_home_sent = true;
-                io.home_sent_at = io.last_tx_return_at;
-                MYBOT_LOGI(TAG, "servo control disabled: center command sent");
-            }
-        }
+        if (s_gimbal.disable_home_pending)
+            service_home(&io, now);
+        expire_run_if_due(now);
         service_charge(&io, now);
+        service_position_probe(&io, rtos_get_time());
         now = rtos_get_time();
         if (s_gimbal.ready && now - io.last_link_rx_at >= LINK_LOSS_MS) {
             MYBOT_LOGW(TAG, "EB521 replies lost, centering again");
@@ -1451,8 +1316,8 @@ static void worker(void *arg)
                 service_home(&io, now);
             }
         }
-        bool motion_work = s_gimbal.settings.motion_enabled &&
-                           (!s_gimbal.ready || s_gimbal.motion.kind != MOTION_NONE || limit_running());
+        bool motion_work = s_gimbal.disable_home_pending || (s_gimbal.settings.motion_enabled &&
+                           (!s_gimbal.ready || s_gimbal.motion.kind != MOTION_NONE || limit_running() || s_gimbal.run.id));
         unsigned wait = io.charge_waiting || motion_work ? RX_POLL_MS : IDLE_WAIT_MS;
         bk7259_gimbal_settings_t settings = s_gimbal.settings;
         uint32_t settings_revision = s_gimbal.settings_revision;
@@ -1567,7 +1432,7 @@ int bk7259_gimbal_prepare(void)
     s_gimbal.aosl_owned = true;
     if (rtos_lock_mutex(&s_lock) != BK_OK)
         goto failed;
-    s_gimbal.home_ticket = 1;
+    s_gimbal.home_ticket = BOOT_HOME_TICKET;
     s_gimbal.settings = settings;
     bk_err_t created = rtos_create_psram_thread(&s_gimbal.worker, BEKEN_APPLICATION_PRIORITY,
                                                 "eb521", worker, STACK_BYTES, NULL);
@@ -1600,7 +1465,7 @@ int bk7259_gimbal_update_dialogue(bool active, bk7259_gimbal_phase_t phase)
         unlock();
         return active ? -1 : 0;
     }
-    if (limit_running())
+    if (limit_running() || (s_gimbal.test.result.limit_run_batch && test_active()))
         recover_home(rtos_get_time());
     else if (test_active())
         finish_test(BK7259_GIMBAL_TEST_INTERRUPTED, rtos_get_time());
@@ -1634,7 +1499,6 @@ int bk7259_gimbal_send_next_command(void)
         s_gimbal.motion.kind = MOTION_TARGET;
         s_gimbal.motion.target.pan = positions[index][0];
         s_gimbal.motion.target.pitch = positions[index][1];
-        s_gimbal.motion.started_at = rtos_get_time();
         ++s_gimbal.motion.revision;
         notify(&s_wake);
     }
@@ -1649,7 +1513,7 @@ int bk7259_gimbal_request(bk7259_gimbal_scene_t scene)
         return -1;
     int result = admit_motion();
     if (result == 0) {
-        queue_scene(scene, rtos_get_time());
+        queue_scene(scene);
         notify(&s_wake);
     }
     unlock();
@@ -1676,7 +1540,8 @@ int bk7259_gimbal_request_probe(void)
 static uint32_t request_center(void)
 {
     s_gimbal.conversation = false;
-    if (s_gimbal.ready) {
+    /* An explicit request supersedes even a startup position query in flight. */
+    if (s_gimbal.ready || s_gimbal.home_ticket == BOOT_HOME_TICKET) {
         start_home();
     } else {
         s_gimbal.motion.kind = MOTION_NONE;
@@ -1813,6 +1678,7 @@ int bk7259_gimbal_get_stats(bk7259_gimbal_stats_snapshot_t *out)
             *out = s_gimbal.test.result;
         out->test_state = s_gimbal.test.state;
         out->test_stage = s_gimbal.test.stage;
+        out->motion_ready = s_gimbal.ready;
     }
     unlock();
     return prepared ? 0 : -1;
@@ -1834,7 +1700,7 @@ int bk7259_gimbal_reset_stats(void)
     return result;
 }
 
-static int schedule_test(bool limits)
+static int schedule_test(bool limits, bool batch)
 {
     if (!mailbox_initialized() || rtos_lock_mutex(&s_lock) != BK_OK)
         return -1;
@@ -1843,15 +1709,10 @@ static int schedule_test(bool limits)
         result = BK7259_GIMBAL_BUSY;
     if (result == 0) {
         memset(&s_gimbal.test, 0, sizeof(s_gimbal.test));
+        s_gimbal.test.result.limit_run_batch = batch;
         if (limits) {
             s_gimbal.test.result.limit_test = true;
-            for (unsigned i = 0; i < BK7259_GIMBAL_LIMIT_STEP_COUNT; ++i) {
-                bk7259_gimbal_limit_step_t *step = &s_gimbal.test.result.limit_steps[i];
-                step->pan = k_limit_targets[i].pan;
-                step->pitch = k_limit_targets[i].pitch;
-                step->pan_pps = LIMIT_PPS;
-                step->pitch_pps = k_limit_targets[i].pitch_pps;
-            }
+            bk7259_run_limit_targets(s_gimbal.test.result.limit_steps);
         }
         s_gimbal.test.state = BK7259_GIMBAL_TEST_SCHEDULED;
         s_gimbal.test.due_at = rtos_get_time() + TEST_START_DELAY_MS;
@@ -1863,12 +1724,17 @@ static int schedule_test(bool limits)
 
 int bk7259_gimbal_schedule_test(void)
 {
-    return schedule_test(false);
+    return schedule_test(false, false);
 }
 
 int bk7259_gimbal_schedule_limit_test(void)
 {
-    return schedule_test(true);
+    return schedule_test(true, false);
+}
+
+int bk7259_gimbal_schedule_limit_run(void)
+{
+    return schedule_test(false, true);
 }
 
 static int wait_for_charge_off(uint32_t ticket, uint32_t timeout_ms)
