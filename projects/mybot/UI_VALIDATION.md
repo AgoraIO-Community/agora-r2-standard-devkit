@@ -8,7 +8,7 @@ This page records the current reproducible checks and remaining release blockers
 It replaces the former chronological development log. Older intermediate
 diagnostics remain available in Git history and are not current instructions.
 
-On 2026-11-27, the Chinese and English video builds passed with EB521 V1.2
+On 2026-12-08, the Chinese and English video builds passed with EB521 V1.3
 enabled. On an earlier hardware test image, two consecutive `happy` runs completed
 and returned to center. The current builds still require board validation.
 
@@ -38,13 +38,13 @@ The build script verified the generated configuration and service endpoint for e
 
 | Item | Chinese | English |
 | --- | ---: | ---: |
-| AP Flash | 1,962,688 B | 1,962,680 B |
-| AP RAM | 174,020 B | 174,020 B |
+| AP Flash | 1,959,848 B | 1,959,840 B |
+| AP RAM | 161,620 B | 161,620 B |
 | AP DTCM | 35,744 B | 35,744 B |
 | CP Flash | 1,295,948 B | 1,295,948 B |
-| Combined image | 3,470,016 B | 3,470,016 B |
-| OTA package | 2,078,048 B | 2,077,664 B |
-| OTA headroom | 19,104 B | 19,488 B |
+| Combined image | 3,467,200 B | 3,467,168 B |
+| OTA package | 2,075,664 B | 2,075,312 B |
+| OTA headroom | 21,488 B | 21,840 B |
 
 ## Host Test Matrix
 
@@ -72,10 +72,8 @@ Coverage includes:
   and 23 expressions.
 - Expression and voiceprint indicator policy.
 - HTTPS retry, timeout, EOF, socket-error isolation, and clock wraparound.
-- EB521 V1.2 probing, four motion scenes, command acknowledgement, arrival confirmation and latency,
-  motion arrival timeouts (250–2000 ms), homing timeouts (900 ms), charging heartbeats during motion,
-  charge-stop fencing, and worker cleanup.
-- The 17-step travel test checks one motion command per step, including four full-span diagonals.
+- EB521 V1.3 position queries, homing and RUN status matching across motion, charging and link recovery.
+- The 17-step travel test covers individual RUN commands and a single RUN containing the entire sequence.
 
 All eight product host suites passed in a serial run. A gimbal test on firmware revision `4bf95c3` recorded fewer than six alternating peaks in the four-second speaking test. All 21 build-tool tests passed.
 
