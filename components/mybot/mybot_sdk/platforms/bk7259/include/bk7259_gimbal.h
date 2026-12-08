@@ -38,29 +38,6 @@ typedef struct {
 } bk7259_gimbal_settings_t;
 
 typedef enum {
-    BK7259_GIMBAL_STATS_NORMAL = 0,
-    BK7259_GIMBAL_STATS_HOME,
-    BK7259_GIMBAL_STATS_GROUP_COUNT,
-} bk7259_gimbal_stats_group_t;
-
-typedef struct {
-    uint32_t reached, rejected, expired, cancelled, pending;
-} bk7259_gimbal_arrival_counts_t;
-
-typedef struct {
-    bk7259_gimbal_arrival_counts_t arrival;
-    uint32_t tx;
-    uint32_t tx_failed;
-    uint32_t accepted;
-    uint32_t rejected;
-    uint32_t pending;
-    uint32_t expired;
-    uint32_t overflow;
-    uint32_t estimated;
-    uint32_t completion_fallback;
-} bk7259_gimbal_stats_counts_t;
-
-typedef enum {
     BK7259_GIMBAL_TEST_NONE,
     BK7259_GIMBAL_TEST_OPENING,
     BK7259_GIMBAL_TEST_LISTENING,
@@ -84,6 +61,22 @@ typedef enum {
 } bk7259_gimbal_test_state_t;
 
 #define BK7259_GIMBAL_LIMIT_STEP_COUNT 17U
+#define BK7259_GIMBAL_RUN_MEDIAN_WINDOW 64U
+
+typedef struct {
+    uint32_t tx, tx_failed, started, done, rejected, fault, timeout, superseded, pending;
+} bk7259_gimbal_run_counts_t;
+
+typedef struct {
+    uint32_t samples, minimum_ms, maximum_ms, median_twice_ms;
+    uint64_t total_ms;
+} bk7259_gimbal_run_latency_t;
+
+typedef struct {
+    bk7259_gimbal_run_counts_t counts;
+    uint32_t stale, bad;
+    bk7259_gimbal_run_latency_t start_latency, done_latency;
+} bk7259_gimbal_run_stats_t;
 
 typedef enum {
     BK7259_GIMBAL_LIMIT_NOT_RUN,
@@ -105,15 +98,12 @@ typedef struct {
 } bk7259_gimbal_limit_step_t;
 
 typedef struct {
-    uint32_t tx, accepted, rejected, expired, overflow, tx_failed;
-    bk7259_gimbal_arrival_counts_t arrival;
+    bk7259_gimbal_run_counts_t run;
     uint32_t motion_pairs;
     uint32_t min_motion_gap_ms;
 } bk7259_gimbal_test_counts_t;
 
-#define BK7259_GIMBAL_STATS_NORMAL_WINDOW_MS 250U
 #define BK7259_GIMBAL_ARRIVAL_MAX_MS 2000U
-#define BK7259_GIMBAL_STATS_HOME_WINDOW_MS 900U
 #define BK7259_GIMBAL_TX_GUARD_MS 40U
 #define BK7259_GIMBAL_MOTION_PERIOD_MS 100U
 #define BK7259_GIMBAL_STATS_POWER_WINDOW_MS 250U
@@ -146,37 +136,20 @@ typedef struct {
 typedef struct {
     bk7259_gimbal_test_state_t test_state;
     bk7259_gimbal_test_stage_t test_stage;
+    /* Live connection state, including when the test counters below are frozen. */
+    bool motion_ready;
     bool limit_test;
+    bool limit_run_batch;
     bk7259_gimbal_limit_step_t limit_steps[BK7259_GIMBAL_LIMIT_STEP_COUNT];
     bk7259_gimbal_test_counts_t test_counts[BK7259_GIMBAL_TEST_STAGE_COUNT];
-    bk7259_gimbal_stats_counts_t groups[BK7259_GIMBAL_STATS_GROUP_COUNT];
     bk7259_gimbal_power_stats_t power;
-    uint32_t arrival_latency_samples;
-    uint32_t arrival_latency_min_ms;
-    uint32_t arrival_latency_max_ms;
-    uint32_t arrival_latency_median_twice_ms;
-    uint64_t arrival_latency_total_ms;
+    bk7259_gimbal_run_stats_t run;
     uint32_t window_ms;
     uint32_t center_confirmed;
     uint32_t move_to_charge_pairs;
     uint32_t charge_to_move_pairs;
     uint32_t min_move_to_charge_idle_ms;
     uint32_t min_charge_to_move_idle_ms;
-    uint32_t e1_00;
-    uint32_t e1_01;
-    uint32_t e1_02;
-    uint32_t e1_04;
-    uint32_t e1_06;
-    uint32_t bad_reply;
-    uint32_t unmatched;
-    uint32_t ambiguous;
-    uint32_t suppressed;
-    uint32_t latency_samples;
-    uint32_t latency_min_ms;
-    uint32_t latency_max_ms;
-    /* Double the exact median to preserve the half millisecond for even counts. */
-    uint32_t latency_median_twice_ms;
-    uint64_t latency_total_ms;
 } bk7259_gimbal_stats_snapshot_t;
 
 #if defined(CONFIG_MYBOT_GIMBAL) && CONFIG_MYBOT_GIMBAL
@@ -198,10 +171,11 @@ int bk7259_gimbal_get_stats(bk7259_gimbal_stats_snapshot_t *out);
 int bk7259_gimbal_reset_stats(void);
 int bk7259_gimbal_schedule_test(void);
 int bk7259_gimbal_schedule_limit_test(void);
+int bk7259_gimbal_schedule_limit_run(void);
 /* Cancel motion and wait for confirmed center. Skips centering while disabled. */
 int bk7259_gimbal_center_wait(uint32_t timeout_ms);
 /* Publish requested policies without waiting for flash or UART. Switching
- * motion off queues one final home without requiring an ACK. Restoring an
+ * motion off checks position and queues one final home if off-center. Restoring an
  * already-disabled setting at boot does not move the servos. A repeated
  * request retries a failed save. get_settings snapshots the latest selection. */
 int bk7259_gimbal_request_motion_enabled(bool enabled);
@@ -223,6 +197,7 @@ static inline int bk7259_gimbal_get_stats(bk7259_gimbal_stats_snapshot_t *out)
 static inline int bk7259_gimbal_reset_stats(void) { return -1; }
 static inline int bk7259_gimbal_schedule_test(void) { return -1; }
 static inline int bk7259_gimbal_schedule_limit_test(void) { return -1; }
+static inline int bk7259_gimbal_schedule_limit_run(void) { return -1; }
 static inline int bk7259_gimbal_request(bk7259_gimbal_scene_t scene)
 { (void)scene; return 0; }
 static inline int bk7259_gimbal_center_wait(uint32_t timeout_ms)

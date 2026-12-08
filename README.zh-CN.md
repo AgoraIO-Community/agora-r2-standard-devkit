@@ -23,7 +23,7 @@
 - 16 kHz、单声道、有符号 16 位音频播放和持久化音量控制。
 - 可选 MIPI CSI 摄像头采集、硬件 H.264 编码和 Agora RTC 视频上行。
 - GC9503CV MIPI 显示、CST7XX 触摸、本地状态界面、Wi-Fi 设置、关机入口和恢复出厂。
-- 通过 UART2 控制 EB521 V1.2 云台，支持自动回中、四种动作场景和供电请求。舵机控制和供电请求首次使用时均开启，随后按保存的设置启动。
+- 通过 UART2 使用 EB521 V1.3 RUN 控制云台，支持自动回中、四种动作场景和供电请求。舵机控制和供电请求首次使用时均开启，随后按保存的设置启动。
 - 一个 GPIO 对话键、EasyFlash 键值存储、HTTPS 传输和派生的设备身份。
 - 内嵌中英文提示音资源，不依赖 SD 卡或单独的资源分区。
 - 统一构建入口，可生成中英文 AP/CP 镜像、组合烧录镜像和 OTA 包。
@@ -136,8 +136,8 @@ python3 scripts/build_all.py --no-clean
 默认输出为：
 
 ```text
-releases/bk7259-zh-CN-video.bin
-releases/bk7259-en-US-video.bin
+releases/r2-zh-CN-video.bin
+releases/r2-en-US-video.bin
 ```
 
 关闭视频后文件名不包含 `-video`；关闭 HTTPS 后文件名增加 `-http`。

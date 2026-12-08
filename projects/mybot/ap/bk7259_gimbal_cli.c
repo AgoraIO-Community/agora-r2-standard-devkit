@@ -153,14 +153,15 @@ static void gimbal_test_command(char *buffer, int length, int argc, char **argv)
 
 static void gimbal_limit_test_command(char *buffer, int length, int argc, char **argv)
 {
-    (void)argv;
-    if (argc != 1) {
-        command_reply(buffer, length, "Usage: gimbal_limit_test");
+    bool batch = argc == 2 && strcmp(argv[1], "run") == 0;
+    if (argc != 1 && !batch) {
+        command_reply(buffer, length, "Usage: gimbal_limit_test [run]");
         return;
     }
-    int result = bk7259_gimbal_schedule_limit_test();
+    int result = batch ? bk7259_gimbal_schedule_limit_run() : bk7259_gimbal_schedule_limit_test();
     if (result == 0)
-        command_reply(buffer, length, "gimbal_limit_test scheduled in 10s. You can unplug Type-C now.");
+        command_reply(buffer, length, batch ? "gimbal_limit_test run scheduled in 10s. You can unplug Type-C now." :
+                      "gimbal_limit_test scheduled in 10s. You can unplug Type-C now.");
     else
         motion_reply(buffer, length, result);
 }
@@ -226,31 +227,17 @@ static void stats_percent(char *percent, size_t capacity, uint64_t accepted, uin
     (void)snprintf(percent, capacity, "%u.%u%%", tenths / 10U, tenths % 10U);
 }
 
-static void stats_arrival(stats_output_t *output, const char *name,
-                          const bk7259_gimbal_arrival_counts_t *arrival, uint32_t overflow)
+static void stats_run_counts(stats_output_t *output, const char *name, const bk7259_gimbal_run_counts_t *c)
 {
-    uint64_t settled = (uint64_t)arrival->reached + arrival->expired + arrival->rejected + overflow;
     char percent[16];
-    stats_percent(percent, sizeof(percent), arrival->reached, settled);
-    stats_line(output, "arrival %s reached=%" PRIu32 " timeout=%" PRIu32 " rejected=%" PRIu32
-               " cancelled=%" PRIu32 " pending=%" PRIu32 " success=%s\r\n",
-               name, arrival->reached, arrival->expired, arrival->rejected,
-               arrival->cancelled, arrival->pending, percent);
-}
-
-static void stats_group(stats_output_t *output, const char *name, const bk7259_gimbal_stats_counts_t *counts)
-{
-    stats_line(output, "%s tx=%" PRIu32 " tx_failed=%" PRIu32 " accepted=%" PRIu32
-               " rejected=%" PRIu32 " timeout=%" PRIu32 " pending=%" PRIu32 "\r\n",
-               name, counts->tx, counts->tx_failed, counts->accepted, counts->rejected,
-               counts->expired, counts->pending);
-    uint64_t settled = (uint64_t)counts->accepted + counts->rejected + counts->expired + counts->overflow;
-    char percent[16];
-    stats_percent(percent, sizeof(percent), counts->accepted, settled);
-    stats_line(output, "%s success=%s overflow=%" PRIu32 " estimated=%" PRIu32
-               " completion_fallback=%" PRIu32 "\r\n", name, percent, counts->overflow,
-               counts->estimated, counts->completion_fallback);
-    stats_arrival(output, name, &counts->arrival, counts->overflow);
+    uint64_t settled = (uint64_t)c->done + c->rejected + c->fault + c->timeout;
+    stats_percent(percent, sizeof(percent), c->done, settled);
+    stats_line(output, "run %s tx=%" PRIu32 " tx_failed=%" PRIu32 " running=%" PRIu32
+               " done=%" PRIu32 " pending=%" PRIu32 "\r\n",
+               name, c->tx, c->tx_failed, c->started, c->done, c->pending);
+    stats_line(output, "run %s rejected=%" PRIu32 " fault=%" PRIu32 " timeout=%" PRIu32
+               " superseded=%" PRIu32 " success=%s\r\n",
+               name, c->rejected, c->fault, c->timeout, c->superseded, percent);
 }
 
 static void stats_limit_steps(stats_output_t *output, const bk7259_gimbal_stats_snapshot_t *stats)
@@ -303,6 +290,10 @@ static void stats_test(stats_output_t *output, const bk7259_gimbal_stats_snapsho
     };
     unsigned state = (unsigned)stats->test_state;
     const char *state_name = state < sizeof(states) / sizeof(states[0]) ? states[state] : "unknown";
+    if (stats->limit_run_batch) {
+        stats_line(output, "test=%s mode=limit_run\r\n", state_name);
+        return;
+    }
     if (stats->limit_test) {
         stats_line(output, "test=%s mode=limit\r\n", state_name);
         stats_limit_steps(output, stats);
@@ -316,17 +307,13 @@ static void stats_test(stats_output_t *output, const bk7259_gimbal_stats_snapsho
     }
     for (unsigned i = BK7259_GIMBAL_TEST_OPENING; i < BK7259_GIMBAL_TEST_STAGE_COUNT; ++i) {
         const bk7259_gimbal_test_counts_t *counts = &stats->test_counts[i];
-        stats_line(output, "stage %s tx=%" PRIu32 " accepted=%" PRIu32
-                   " rejected=%" PRIu32 " timeout=%" PRIu32 " overflow=%" PRIu32
-                   " tx_failed=%" PRIu32 "\r\n", stages[i], counts->tx, counts->accepted,
-                   counts->rejected, counts->expired, counts->overflow, counts->tx_failed);
         if (counts->motion_pairs != 0) {
             stats_line(output, "stage %s motion_pairs=%" PRIu32 " min_motion_gap=%" PRIu32 "ms\r\n",
                        stages[i], counts->motion_pairs, counts->min_motion_gap_ms);
         } else {
             stats_line(output, "stage %s motion_pairs=0 min_motion_gap=n/a\r\n", stages[i]);
         }
-        stats_arrival(output, stages[i], &counts->arrival, counts->overflow);
+        stats_run_counts(output, stages[i], &counts->run);
     }
 }
 
@@ -408,38 +395,23 @@ static void gimbal_stats_command(char *buffer, int length, int argc, char **argv
     }
     stats_output_t output = {0};
     stats_test(&output, &stats);
-    stats_line(&output, "gimbal_stats window=%" PRIu32 "ms reply_wait normal=%ums home=%ums power=%ums\r\n",
-               stats.window_ms, BK7259_GIMBAL_STATS_NORMAL_WINDOW_MS, BK7259_GIMBAL_STATS_HOME_WINDOW_MS,
-               BK7259_GIMBAL_STATS_POWER_WINDOW_MS);
-    stats_line(&output, "arrival_wait normal=%u..%ums home=%ums\r\n", BK7259_GIMBAL_STATS_NORMAL_WINDOW_MS,
-               BK7259_GIMBAL_ARRIVAL_MAX_MS, BK7259_GIMBAL_STATS_HOME_WINDOW_MS);
+    stats_line(&output, "gimbal link ready=%u single_move=6A\r\n", (unsigned)stats.motion_ready);
+    stats_line(&output, "gimbal_stats window=%" PRIu32 "ms center_confirmed=%" PRIu32 " power_reply_wait=%ums\r\n",
+               stats.window_ms, stats.center_confirmed, BK7259_GIMBAL_STATS_POWER_WINDOW_MS);
     stats_line(&output, "uart tx_guard=%ums ordinary_period=%ums\r\n",
                BK7259_GIMBAL_TX_GUARD_MS, BK7259_GIMBAL_MOTION_PERIOD_MS);
     stats_idle_gap(&output, "move_to_charge", stats.move_to_charge_pairs, stats.min_move_to_charge_idle_ms);
     stats_idle_gap(&output, "charge_to_move", stats.charge_to_move_pairs, stats.min_charge_to_move_idle_ms);
-    const bk7259_gimbal_stats_counts_t *normal = &stats.groups[BK7259_GIMBAL_STATS_NORMAL];
-    const bk7259_gimbal_stats_counts_t *home = &stats.groups[BK7259_GIMBAL_STATS_HOME];
-    uint64_t motion_tx = (uint64_t)normal->tx + home->tx;
-    uint64_t short_ok_rx = (uint64_t)stats.e1_00 + stats.e1_04;
-    uint64_t accepted = (uint64_t)normal->accepted + home->accepted;
-    uint64_t completion_fallback = (uint64_t)normal->completion_fallback + home->completion_fallback;
-    stats_line(&output, "motion tx=%" PRIu64 " short_ok_rx=%" PRIu64
-               " short_ok_matched=%" PRIu64 " center_confirmed=%" PRIu32 "\r\n",
-               motion_tx, short_ok_rx, accepted - completion_fallback, stats.center_confirmed);
-    stats_group(&output, "normal", normal);
-    stats_group(&output, "home", home);
-    stats_line(&output, "E1 00=%" PRIu32 " 01=%" PRIu32 " 02=%" PRIu32
-               " 04=%" PRIu32 " 06=%" PRIu32 "\r\n",
-               stats.e1_00, stats.e1_01, stats.e1_02, stats.e1_04, stats.e1_06);
-    stats_line(&output, "feedback bad=%" PRIu32 " unmatched=%" PRIu32
-               " ambiguous=%" PRIu32 " suppressed=%" PRIu32 "\r\n",
-               stats.bad_reply, stats.unmatched, stats.ambiguous, stats.suppressed);
-    stats_latency(&output, "latency", stats.latency_samples, stats.latency_min_ms,
-                  stats.latency_total_ms, stats.latency_median_twice_ms, stats.latency_max_ms);
-    stats_latency(&output, "arrival_latency", stats.arrival_latency_samples, stats.arrival_latency_min_ms,
-                  stats.arrival_latency_total_ms, stats.arrival_latency_median_twice_ms,
-                  stats.arrival_latency_max_ms);
     stats_power(&output, &stats.power);
+    stats_run_counts(&output, "all", &stats.run.counts);
+    stats_line(&output, "run feedback stale=%" PRIu32 " bad=%" PRIu32 " median_window=%u\r\n",
+               stats.run.stale, stats.run.bad, BK7259_GIMBAL_RUN_MEDIAN_WINDOW);
+    const bk7259_gimbal_run_latency_t *start = &stats.run.start_latency;
+    const bk7259_gimbal_run_latency_t *done = &stats.run.done_latency;
+    stats_latency(&output, "run_start_latency", start->samples, start->minimum_ms, start->total_ms,
+                  start->median_twice_ms, start->maximum_ms);
+    stats_latency(&output, "run_done_latency", done->samples, done->minimum_ms, done->total_ms,
+                  done->median_twice_ms, done->maximum_ms);
     stats_flush(&output);
     command_reply(buffer, length, output.failed ? "gimbal_stats output incomplete" : "gimbal_stats report sent");
 }
@@ -451,7 +423,7 @@ static const struct cli_command k_commands[] = {
     {"gimbal_charge", "gimbal_charge on|off: control EB521 charging heartbeat", gimbal_charge_command},
     {"gimbal_probe", "gimbal_probe: check the EB521 UART link", gimbal_probe_command},
     {"gimbal_test", "gimbal_test: schedule one motion test in 10 seconds", gimbal_test_command},
-    {"gimbal_limit_test", "gimbal_limit_test: test gimbal travel limits at 1000 PPS in 10 seconds", gimbal_limit_test_command},
+    {"gimbal_limit_test", "gimbal_limit_test [run]: test travel limits stepwise or as one RUN", gimbal_limit_test_command},
     {"gimbal_stats", "gimbal_stats [reset]: read or clear UART motion statistics", gimbal_stats_command},
 };
 
@@ -463,7 +435,7 @@ int bk7259_gimbal_cli_init(void)
     int result = cli_register_commands(k_commands, sizeof(k_commands) / sizeof(k_commands[0]));
     if (result == 0) {
         s_registered = true;
-        BK_LOGI(TAG, "EB521 V1.2 commands: gimbal_dialogue, gimbal_scene, gimbal_cmd, gimbal_probe, gimbal_charge, gimbal_test, gimbal_limit_test, gimbal_stats\r\n");
+        BK_LOGI(TAG, "EB521 V1.3 UART commands: gimbal_dialogue, gimbal_scene, gimbal_cmd, gimbal_probe, gimbal_charge, gimbal_test, gimbal_limit_test, gimbal_stats\r\n");
     }
     return result;
 }

@@ -1,7 +1,7 @@
-# EB521 V1.2 Tests
+# EB521 V1.3 Tests
 
 The default R2 AP firmware enables `CONFIG_MYBOT_GIMBAL`. These tests run the
-same V1.2 driver with a simulated UART controller.
+same RUN driver with a simulated UART controller.
 
 ## Run
 
@@ -21,10 +21,7 @@ The tests compile the actual `bk7259_gimbal.c` and AP CLI registration. Small
 UART/GPIO/RTOS headers replace hardware dependencies, while pthreads run the
 production UART worker.
 
-The controller model uses UART2 with GPIO2 TX and GPIO3 RX. It separates the
-`E1` motion acceptance and completion replies, accepts `0x66` during motion,
-and can delay or drop replies, reject commands, or report an already-reached
-target.
+The controller model uses UART2 with GPIO2 TX and GPIO3 RX. It decodes position queries and RUN frames, emits start and completion events, and services charging while an action is active. Tests can delay, corrupt or drop replies and reject RUN commands.
 
 Host time runs ten times faster than device time.
 
@@ -34,8 +31,8 @@ The suite covers:
 
 - CRC vectors, fragmented frames, glued frames, invalid lengths, and bad CRCs.
 - Boot with a missing or uninitialized board, hot unplug and reconnection,
-  and confirmed homing at 1000 pps.
-- Ordinary moves waiting for a matching E1/06 or an attributable E1/04. E1/00 records acceptance. The arrival deadline accounts for the slower axis, with a 250 ms minimum. Charging and homing are serviced independently.
+  and position checks before homing at startup, hangup and recovery.
+- One-step and batched RUN completion, action ID matching, superseded actions, timeout recovery, and homing query responses.
 - Default charging, heartbeats during motion, stop acknowledgement and timeout.
 - Shared voice and CLI motion admission, dialogue phases, and CLI argument validation.
 - Worker start/stop, AOSL references, retained resources, and cleanup retry.

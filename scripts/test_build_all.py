@@ -38,9 +38,9 @@ class BuildAllTests(unittest.TestCase):
                                          f"{scheme}://{host}/api".encode("ascii"))
                         suffix = "" if https else "-http"
                         self.assertEqual(build_all.firmware_name(language, video, enabled),
-                                         f"bk7259-{language}-video{suffix}")
+                                         f"r2-{language}-video{suffix}")
                         self.assertEqual(build_all.firmware_name(language, False, enabled),
-                                         f"bk7259-{language}{suffix}")
+                                         f"r2-{language}{suffix}")
 
     def test_firmware_rejects_wrong_or_multiple_endpoint_schemes(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -209,7 +209,7 @@ class BuildAllTests(unittest.TestCase):
             (vendor / "bk_solution_ai/components").mkdir(parents=True)
             outputs = root / "releases"
             outputs.mkdir()
-            images = [outputs / f"bk7259-{language}-video.bin" for language in build_all.LANGUAGES]
+            images = [outputs / f"r2-{language}-video.bin" for language in build_all.LANGUAGES]
             for image in images:
                 image.write_bytes(b"previous")
             built = root / "new-image.bin"

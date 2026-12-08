@@ -25,7 +25,7 @@ deployment.
 - 16 kHz mono signed 16-bit audio playback and persistent volume control.
 - Optional MIPI CSI camera capture, hardware H.264 encoding, and Agora RTC video uplink.
 - GC9503CV MIPI display, CST7XX touch, local status UI, Wi-Fi setup, power off, and factory reset.
-- EB521 V1.2 gimbal control over UART2 with automatic centering, four motion scenes, and a charging heartbeat. Motion and charging default to on at first use and follow the saved settings on later boots.
+- EB521 V1.3 RUN motion over UART2 with automatic centering, four motion scenes, and a charging heartbeat. Motion and charging default to on at first use and follow the saved settings on later boots.
 - One GPIO conversation key, EasyFlash key-value storage, HTTPS transport, and derived
   device identity.
 - Embedded Chinese and English prompt assets, with no SD card or separate asset partition.
@@ -145,8 +145,8 @@ Only `MYBOT_AUDIO_PTIME_MS=60` is supported by the pinned RTSA package.
 The default outputs are:
 
 ```text
-releases/bk7259-zh-CN-video.bin
-releases/bk7259-en-US-video.bin
+releases/r2-zh-CN-video.bin
+releases/r2-en-US-video.bin
 ```
 
 If video is disabled in the AP defconfig, `-video` is omitted. If HTTPS is disabled,
