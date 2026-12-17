@@ -8,7 +8,7 @@ This page records the current reproducible checks and remaining release blockers
 It replaces the former chronological development log. Older intermediate
 diagnostics remain available in Git history and are not current instructions.
 
-On 2026-12-08, the Chinese and English video builds passed with EB521 V1.3
+On 2026-12-17, the Chinese and English video builds passed with EB521 V1.3
 enabled. On an earlier hardware test image, two consecutive `happy` runs completed
 and returned to center. The current builds still require board validation.
 
@@ -36,15 +36,17 @@ python3 scripts/build_all.py --language both
 It builds both languages, both cores, the combined image, and the OTA package.
 The build script verified the generated configuration and service endpoint for each language.
 
+The Go Daddy G2 root certificate was present only in the English AP image.
+
 | Item | Chinese | English |
 | --- | ---: | ---: |
-| AP Flash | 1,959,848 B | 1,959,840 B |
+| AP Flash | 1,961,456 B | 1,962,832 B |
 | AP RAM | 161,620 B | 161,620 B |
 | AP DTCM | 35,744 B | 35,744 B |
 | CP Flash | 1,295,948 B | 1,295,948 B |
-| Combined image | 3,467,200 B | 3,467,168 B |
-| OTA package | 2,075,664 B | 2,075,312 B |
-| OTA headroom | 21,488 B | 21,840 B |
+| Combined image | 3,468,800 B | 3,470,176 B |
+| OTA package | 2,076,336 B | 2,076,880 B |
+| OTA headroom | 20,816 B | 20,272 B |
 
 ## Host Test Matrix
 
