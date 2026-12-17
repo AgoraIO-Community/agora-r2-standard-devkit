@@ -62,8 +62,18 @@ static int deadline_remaining_ms(uint32_t start, uint32_t timeout_ms) {
 static void log_tls_error(const char *operation, int error) {
     char description[96];
     mbedtls_strerror(error, description, sizeof(description));
-    MYBOT_LOGE(TAG, "%s failed (-0x%04x: %s)", operation,
-            (unsigned int)(error < 0 ? -error : error), description);
+    MYBOT_LOGE(TAG, "%s failed (-0x%04x%s%s)", operation,
+            (unsigned int)(error < 0 ? -error : error), description[0] ? ": " : "", description);
+}
+
+static void log_verify_error(const char *host, uint32_t flags) {
+    char reason[192];
+    int len = mbedtls_x509_crt_verify_info(reason, sizeof(reason), "", flags);
+    if (len > 0 && reason[len - 1] == '\n') {
+        reason[len - 1] = '\0';
+    }
+    MYBOT_LOGE(TAG, "TLS certificate verification failed host=%s verify_flags=0x%08x %s",
+               host, (unsigned int)flags, len > 0 ? reason : "");
 }
 
 static void dns_request_destroy(dns_request_t *request) {
@@ -375,6 +385,13 @@ static int https_connect(void **out_connection, const char *host, uint16_t port,
                                      MYBOT_BK7259_DIGICERT_GLOBAL_ROOT_G2_PEM,
                                      sizeof(MYBOT_BK7259_DIGICERT_GLOBAL_ROOT_G2_PEM));
     }
+#if defined(CONFIG_MYBOT_LANGUAGE_EN_US) && CONFIG_MYBOT_LANGUAGE_EN_US
+    if (ret == 0) {
+        ret = mbedtls_x509_crt_parse(&connection->ca_chain,
+                                     MYBOT_BK7259_GODADDY_ROOT_G2_PEM,
+                                     sizeof(MYBOT_BK7259_GODADDY_ROOT_G2_PEM));
+    }
+#endif
     if (ret != 0) {
         log_tls_error("CA parse", ret);
         goto fail;
@@ -402,8 +419,13 @@ static int https_connect(void **out_connection, const char *host, uint16_t port,
 
     mbedtls_ssl_set_bio(&connection->ssl, &connection->net, socket_send,
                         socket_recv, NULL);
-    if (tls_handshake(connection, start, timeout) < 0 ||
-        mbedtls_ssl_get_verify_result(&connection->ssl) != 0) {
+    ret = tls_handshake(connection, start, timeout);
+    uint32_t flags = mbedtls_ssl_get_verify_result(&connection->ssl);
+    if (ret < 0 || flags != 0) {
+        /* UINT32_MAX means the handshake did not produce a verification result. */
+        if (flags != 0 && flags != UINT32_MAX) {
+            log_verify_error(host, flags);
+        }
         goto fail;
     }
 
